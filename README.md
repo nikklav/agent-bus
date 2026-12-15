@@ -28,13 +28,15 @@ Multi-agent features inside a single IDE or CLI only coordinate agents from that
 
 ## Install
 
-### Option 1: Install as a CLI tool (`uv` / `pipx` / `pip`)
+### Option 1: Install from PyPI (`uv` / `pipx` / `pip`)
 
 ```bash
-uv tool install git+https://github.com/nikklav/agent-bus
+uv tool install sqlite-agent-bus
 # or
-pip install git+https://github.com/nikklav/agent-bus
+pip install sqlite-agent-bus
 ```
+
+This installs the `agent-bus` CLI and the `agent_bus` Python package.
 
 ### Option 2: Vendor as a single zero-dependency script
 

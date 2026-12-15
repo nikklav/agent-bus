@@ -3,11 +3,12 @@ requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"
 
 [project]
-name = "agent-bus"
+name = "sqlite-agent-bus"
 version = "0.1.0"
 description = "Fast, zero-dependency SQLite coordination bus for cross-provider AI coding agents"
 readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [{ name = "Nik Klavžar" }]
 keywords = [
@@ -45,6 +46,7 @@ agent-bus = "agent_bus.cli:main"
 Homepage = "https://github.com/nikklav/agent-bus"
 Repository = "https://github.com/nikklav/agent-bus"
 Issues = "https://github.com/nikklav/agent-bus/issues"
+Changelog = "https://github.com/nikklav/agent-bus/blob/main/CHANGELOG.md"
 
 [dependency-groups]
 dev = ["pytest>=8.0", "ruff>=0.8"]
@@ -54,6 +56,9 @@ packages = ["src/agent_bus"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "skills/agent-bus/SKILL.md" = "agent_bus/SKILL.md"
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/tests", "/skills", "/README.md", "/LICENSE", "/CHANGELOG.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
