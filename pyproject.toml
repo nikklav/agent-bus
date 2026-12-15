@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sqlite-agent-bus"
-version = "0.2.0"
+version = "0.2.1"
 description = "Fast, zero-dependency SQLite coordination bus (CLI, Skill & MCP server) for cross-provider AI coding agents"
 readme = "README.md"
 license = "MIT"

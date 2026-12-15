@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -797,3 +798,401 @@ def test_mcp_stdio_server_jsonl_and_content_length_framing(tmp_path):
     assert raw_resp.startswith(b"Content-Length: ")
     body_resp = json.loads(raw_resp.split(b"\r\n\r\n", 1)[1].decode("utf-8"))
     assert body_resp == {"jsonrpc": "2.0", "id": 99, "result": {}}
+
+
+def test_event_driven_wakeup_ignores_long_poll_interval(bus):
+    bus.register(name="waiter", provider="claude-code")
+    bus.register(name="sender", provider="codex")
+
+    def _delayed_send():
+        time.sleep(0.05)
+        # Separate AgentBus instance simulates another process sending and pinging AF_UNIX.
+        with AgentBus(bus.bus_dir) as peer_bus:
+            peer_bus.send(from_ref="sender", to_ref="waiter", body="instant ping")
+
+    t = threading.Thread(target=_delayed_send)
+    t0 = time.perf_counter()
+    t.start()
+    try:
+        # Even with poll_interval=10s, event-driven wake-up must deliver immediately (<0.3s total).
+        got = bus.wait_for_messages(
+            session_ref="waiter",
+            timeout=5.0,
+            poll_interval=10.0,
+        )
+    finally:
+        t.join()
+    elapsed = time.perf_counter() - t0
+    assert [m["body"] for m in got] == ["instant ping"]
+    assert elapsed < 0.35
+
+
+def test_idle_hook_check_skips_importing_sqlite3_and_json(tmp_path):
+    bus_dir = str(tmp_path / "hook-fast-bus")
+    with AgentBus(bus_dir) as bus:
+        bus.register(name="claude-hook", provider="claude-code")
+        bus.register(name="peer", provider="codex")
+        bus.send(from_ref="peer", to_ref="claude-hook", body="first msg")
+
+    # First check drains unread and records the 4-byte SQLite FileChangeCounter stamp.
+    p1 = subprocess.run(
+        [
+            sys.executable,
+            str(CLI_PATH),
+            "--bus-dir",
+            bus_dir,
+            "check",
+            "--as",
+            "claude-hook",
+            "--mark-read",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "first msg" in p1.stdout
+
+    # Subsequent idle check must exit 0 with 0 bytes AND without loading sqlite3 or json.
+    probe = (
+        "import sys; "
+        f"sys.path.insert(0, {str(CLI_PATH.parents[1])!r}); "
+        "from agent_bus.cli import main; "
+        f"rc = main(['--bus-dir', {bus_dir!r}, 'check', '--as', 'claude-hook', '--mark-read']); "
+        "assert rc == 0; "
+        "assert 'sqlite3' not in sys.modules, 'sqlite3 should not be imported on idle check'; "
+        "assert 'json' not in sys.modules, 'json should not be imported on idle check'"
+    )
+    subprocess.run([sys.executable, "-S", "-c", probe], check=True)
+
+    # As soon as a new message commits, FileChangeCounter advances and check wakes up.
+    with AgentBus(bus_dir) as bus:
+        bus.send(from_ref="peer", to_ref="claude-hook", body="second msg")
+    p2 = subprocess.run(
+        [
+            sys.executable,
+            str(CLI_PATH),
+            "--bus-dir",
+            bus_dir,
+            "check",
+            "--as",
+            "claude-hook",
+            "--mark-read",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "second msg" in p2.stdout
+
+
+def test_pure_arithmetic_iso_timestamps_match_stdlib_datetime():
+    sample_epochs = [
+        0,
+        951782400,  # 2000-02-29 leap century
+        1709208045,  # 2024-02-29 leap year
+        1797350000,  # 2026-12-15
+        4102444799,  # 2099-12-31T23:59:59
+    ]
+    for sec in sample_epochs:
+        ns = sec * 1_000_000_000 + 123_456_000
+        formatted = bus_mod._iso_from_ns(ns)
+        expected = (
+            datetime.fromtimestamp(sec, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+            + ".123456Z"
+        )
+        assert formatted == expected
+        parsed = bus_mod._parse_iso_epoch(formatted)
+        assert abs(parsed - (sec + 0.123456)) < 1e-6
+
+
+def test_help_flags_after_double_dash_and_main_return_codes(tmp_path, capsys):
+    bus_dir = str(tmp_path / "help-bus")
+    # C1: main([]) and main(["--help"]) return int codes without raising SystemExit.
+    assert bus_mod.main(["--help"]) == 0
+    capsys.readouterr()
+
+    assert (
+        bus_mod.main(
+            [
+                "--bus-dir",
+                bus_dir,
+                "register",
+                "--name",
+                "a",
+                "--provider",
+                "claude-code",
+            ]
+        )
+        == 0
+    )
+    assert (
+        bus_mod.main(
+            ["--bus-dir", bus_dir, "register", "--name", "b", "--provider", "codex"]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    # Literal '--help' and '-h' after '--' must execute the command, never silently drop it.
+    assert (
+        bus_mod.main(
+            ["--bus-dir", bus_dir, "send", "--as", "a", "--to", "b", "--", "--help"]
+        )
+        == 0
+    )
+    assert (
+        bus_mod.main(
+            ["--bus-dir", bus_dir, "note", "set", "--as", "a", "flag", "--", "-h"]
+        )
+        == 0
+    )
+    assert bus_mod.main(["--bus-dir", bus_dir, "--json", "search", "--", "--help"]) == 0
+    capsys.readouterr()
+
+    with AgentBus(bus_dir) as bus:
+        assert [m["body"] for m in bus.inbox(session_ref="b", unread_only=True)] == [
+            "--help"
+        ]
+        assert bus.note_get("flag")["value"] == "-h"
+
+    # L3: single-dash typo flag fails with exit 2; watch --once --json on empty bus outputs "[]".
+    assert bus_mod.main(["--bus-dir", bus_dir, "release", "--as", "a", "-a"]) == 2
+    empty_dir = str(tmp_path / "empty-watch")
+    assert bus_mod.main(["--bus-dir", empty_dir, "--json", "watch", "--once"]) == 0
+    out_empty = capsys.readouterr().out.strip()
+    assert json.loads(out_empty) == []
+
+
+def test_exact_glob_intersection_canonical_release_and_root_guard(bus):
+    bus.register(name="a", provider="claude-code")
+    bus.register(name="b", provider="codex")
+
+    # C2: root-wide file claims ("/" or ".") are rejected to prevent whole-repo lockouts.
+    for root_claim in ("/", ".", "file:/", "file:."):
+        with pytest.raises(ValueError, match="refusing root-wide file claim"):
+            bus.claim(session_ref="a", resource=root_claim)
+
+    # H1: non-overlapping globs in same directory or different extensions must NOT false-positive.
+    bus.claim(session_ref="a", resource="tests/test_items*.py")
+    bus.claim(session_ref="b", resource="tests/test_users*.py")
+    bus.claim(session_ref="a", resource="src/**/*.py")
+    bus.claim(session_ref="b", resource="src/ui/*.tsx")
+    bus.claim(session_ref="a", resource="app/[locale]/layout.tsx")
+    bus.claim(session_ref="b", resource="app/[id]/page.tsx")
+
+    # H1: overlapping globs and directory-inside-extension-glob MUST conflict.
+    with pytest.raises(RuntimeError, match="conflicts with"):
+        bus.claim(session_ref="b", resource="tests/test_*items*.py")
+    bus.claim(session_ref="a", resource="frontend/**/*.tsx")
+    with pytest.raises(RuntimeError, match="conflicts with"):
+        bus.claim(session_ref="b", resource="frontend/components/")
+    with pytest.raises(RuntimeError, match="conflicts with"):
+        bus.claim(session_ref="b", resource="src//sub/../core/models.py")
+
+    # H2: releasing under alternate canonical spelling ("src/x.py" vs "file:src/x.py", "dir" vs "dir/") works.
+    bus.claim(session_ref="a", resource="file:lib/helper.py")
+    assert bus.release(session_ref="a", resource="lib/helper.py") == 1
+    bus.claim(session_ref="a", resource="pkg/mod/")
+    assert bus.release(session_ref="a", resource="pkg/mod") == 1
+
+
+def test_mcp_hardening_string_coercion_db_recreate_mime_headers_and_leave(tmp_path):
+    bus_dir = tmp_path / "mcp-hardened"
+    with AgentBus(bus_dir) as bus:
+        # C4: non-dict request, empty batch, non-dict params/arguments never crash handle_mcp_request.
+        assert bus_mod.handle_mcp_request(bus, "bad")["error"]["code"] == -32600
+        assert bus_mod.handle_mcp_request(bus, [])["error"]["code"] == -32600
+        assert (
+            bus_mod.handle_mcp_request(
+                bus, {"jsonrpc": "2.0", "id": 1, "method": "ping", "params": [1]}
+            )["error"]["code"]
+            == -32602
+        )
+
+        # M6: null required fields return isError=True instead of registering "none".
+        r_null = bus_mod.handle_mcp_request(
+            bus,
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "bus_register",
+                    "arguments": {"name": None, "provider": "codex"},
+                },
+            },
+        )
+        assert r_null["result"]["isError"] is True
+
+        # Register via JSON-RPC batch; C2: string "topics" and string "resources" wrap cleanly instead of char-splitting.
+        batch = [
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "bus_register",
+                    "arguments": {
+                        "name": "mcp-a",
+                        "provider": "cursor",
+                        "topics": "api",
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "bus_claim",
+                    "arguments": {
+                        "action": "claim",
+                        "as_session": "mcp-a",
+                        "resources": "src/api/",
+                    },
+                },
+            },
+        ]
+        b_resp = bus_mod.handle_mcp_request(bus, batch)
+        assert isinstance(b_resp, list) and len(b_resp) == 2
+        assert [c["resource"] for c in bus.list_claims()] == ["src/api/"]
+        assert bus.list_sessions()[0]["topics"] == ["api"]
+
+        # M6: empty note preserves "value": "" in bus_note ls/get; bus_sync status="done" leaves & releases claims.
+        bus.note_set(session_ref="mcp-a", key="empty-note", value="")
+        n_ls = bus_mod.handle_mcp_request(
+            bus,
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "bus_note", "arguments": {"action": "ls"}},
+            },
+        )
+        notes_payload = json.loads(n_ls["result"]["content"][0]["text"])
+        assert notes_payload[0]["value"] == ""
+
+        done_resp = bus_mod.handle_mcp_request(
+            bus,
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "bus_sync",
+                    "arguments": {
+                        "as_session": "mcp-a",
+                        "status": "done",
+                        "summary": "bye",
+                    },
+                },
+            },
+        )
+        assert json.loads(done_resp["result"]["content"][0]["text"])["status"] == "done"
+        assert bus.list_claims() == []
+
+        # C4: deleting bus.db while AgentBus is alive recreates schema seamlessly on next call.
+        os.unlink(bus.db_path)
+        reg_after = bus_mod.handle_mcp_request(
+            bus,
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "bus_register",
+                    "arguments": {"name": "mcp-reborn", "provider": "cursor"},
+                },
+            },
+        )
+        assert reg_after["result"]["isError"] is False
+
+        # C4: Content-Type header preceding Content-Length works cleanly.
+        ping_bytes = json.dumps({"jsonrpc": "2.0", "id": 88, "method": "ping"}).encode(
+            "utf-8"
+        )
+        mime_in = io.BytesIO(
+            b"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n"
+            + f"Content-Length: {len(ping_bytes)}\r\n\r\n".encode("ascii")
+            + ping_bytes
+        )
+        mime_out = io.BytesIO()
+        assert bus_mod.serve_mcp(bus, in_stream=mime_in, out_stream=mime_out) == 0
+        assert b'"id":88' in mime_out.getvalue()
+
+
+def test_session_id_shadowing_ack_cursor_limits_worktree_hooks_and_vendored_skill(
+    tmp_path,
+):
+    # M3: embedded SKILL.md stays byte-for-byte synced with skills/agent-bus/SKILL.md.
+    repo_skill = (
+        Path(__file__).resolve().parents[1] / "skills" / "agent-bus" / "SKILL.md"
+    ).read_text(encoding="utf-8")
+    assert bus_mod._EMBEDDED_SKILL_MD.strip() == repo_skill.strip()
+
+    with AgentBus(tmp_path / "sec-bus") as bus:
+        bus.register(name="alice", provider="claude-code")
+        # H6: cannot register session_id matching an existing session's name, whitespace, or 'all'.
+        with pytest.raises(ValueError):
+            bus.register(name="bob", provider="codex", session_id="alice")
+        with pytest.raises(ValueError):
+            bus.register(name="bob", provider="codex", session_id="   ")
+        with pytest.raises(ValueError):
+            bus.register(name="bob", provider="codex", session_id="all")
+
+        bus.register(name="bob", provider="codex")
+        bus.register(name="carol", provider="antigravity")
+
+        # M2: ack(#2) must NOT advance last_seen_msg_id past unread message #1 from another peer.
+        m1 = bus.send(from_ref="bob", to_ref="alice", body="unread first")
+        m2 = bus.send(from_ref="carol", to_ref="alice", kind="request", body="second")
+        bus.ack(session_ref="alice", message_id=m2["id"])
+        unread_ids = [m["id"] for m in bus.inbox(session_ref="alice", unread_only=True)]
+        assert m1["id"] in unread_ids
+
+        # M1: non-positive limits and NaN/inf timeouts raise ValueError.
+        with pytest.raises(ValueError):
+            bus.check(session_ref="alice", limit=0)
+        with pytest.raises(ValueError):
+            bus.sync(session_ref="alice", limit=-1)
+        with pytest.raises(ValueError):
+            bus.wait_for_messages(session_ref="alice", timeout=float("nan"))
+
+    # H3 & M4: install_hooks in a git worktree writes pre-commit into common_git/hooks and handles "hooks": null.
+    main_git = tmp_path / "main-repo" / ".git"
+    wt_gitdir = main_git / "worktrees" / "wt1"
+    wt_gitdir.mkdir(parents=True)
+    (wt_gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+    wt_root = tmp_path / "wt1"
+    (wt_root / ".claude").mkdir(parents=True)
+    (wt_root / ".git").write_text(f"gitdir: {wt_gitdir}\n", encoding="utf-8")
+    (wt_root / ".claude" / "settings.json").write_text(
+        '{"hooks": null}', encoding="utf-8"
+    )
+
+    h = bus_mod.install_hooks(
+        repo_dir=str(wt_root), git_pre_commit=True, as_session="claude-wt"
+    )
+    assert Path(h["git_hook_path"]) == main_git / "hooks" / "pre-commit"
+    assert Path(h["git_hook_path"]).is_file()
+    saved_cfg = json.loads(
+        (wt_root / ".claude" / "settings.json").read_text(encoding="utf-8")
+    )
+    assert "--as claude-wt" in json.dumps(saved_cfg["hooks"]["UserPromptSubmit"])
+
+
+def test_multithreaded_close_releases_worker_connections_cleanly(tmp_path):
+    bus = AgentBus(tmp_path / "mt-bus")
+    bus.register(name="main", provider="claude-code")
+
+    def _worker(i: int) -> None:
+        bus.register(name=f"w-{i}", provider="codex")
+        bus.inbox(session_ref=f"w-{i}", unread_only=True)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for fut in [pool.submit(_worker, i) for i in range(4)]:
+            fut.result()
+
+    assert len(bus._all_conns) >= 2
+    bus.close()
+    assert bus._all_conns == []

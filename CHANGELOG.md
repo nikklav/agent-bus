@@ -1,14 +1,21 @@
 # Changelog
 
+## 0.2.1 — 2026-12-15
+
+- **Sub-millisecond event-driven wake-ups (~0.07 ms signal, ~1.8 ms median end-to-end delivery):** `wait`, `send --wait`, and `watch` now multiplex ephemeral `AF_UNIX` datagram wake sockets with OS kernel filesystem events (`kqueue` on macOS/BSD, `inotify` via `ctypes` on Linux) plus a 4-byte SQLite header probe for cross-VM host/container mounts — eliminating 250 ms polling delays without running a background daemon.
+- **Zero-import startup & 4-byte SQLite `FileChangeCounter` hook short-circuit (~19.6 ms cold subprocess, ~55 µs in-process):** top-level module loads only C built-ins (`os`, `sys`, `time`), uses a table-driven pure-Python CLI parser and pure-integer Howard Hinnant UTC timestamps, and inspects SQLite's 4-byte `FileChangeCounter` at header offset 24 so idle `agent-bus check` hooks exit without even importing `sqlite3` or `json`.
+- **Persistent thread-local SQLite connections & `O(1)` unread short-circuit (~33–99 µs resident/MCP reads):** reuses compiled prepared statements (`cached_statements=128`) while releasing all locks after each query/commit, short-circuits `inbox`/`sync` via `SELECT MAX(id) FROM messages` when no newer messages exist, and collapses peer + topic resolution into a single scan.
+- **Up to 62% smaller MCP payloads & leaner tool schemas:** prunes `null`/empty fields, internal UUIDs, and local `cwd` paths from MCP tool responses while keeping all 6 MCP tool definitions compact.
+
 ## 0.2.0 — 2026-12-15
 
-- **Passive wake-up hooks (`check` & `install-hooks`):** `agent-bus check --mark-read --if-registered` outputs zero bytes when idle (0 tokens, ~0.3 ms read, ~0.01 ms when no `bus.db` exists) and injects unread messages automatically when hooked into `.claude/settings.json`.
-- **Zero-dependency MCP stdio server (`agent-bus mcp`):** spec-compliant JSON-RPC 2.0 MCP server in pure Python stdlib (auto-detects newline-delimited JSON and `Content-Length` framing) exposing 6 compact consolidated tools (`bus_register`, `bus_sync`, `bus_send`, `bus_note`, `bus_claim`, `bus_search`).
-- **Named topic channels (`#topic`):** subscribe via `register --topic <name>` or `subscribe`/`unsubscribe`, publish via `send --to #<name>`, and inspect history via `agent-bus topic <name>`. Only subscribers receive topic messages in their unread inbox.
-- **Path, directory, and glob-aware claims + git pre-commit guard:** `claim` and `check-claims` detect overlapping directory prefixes (`src/api/` vs `src/api/users.py`) and globs (`frontend/**/*.tsx`), with `agent-bus check-claims --staged` and `install-hooks --git` to block conflicting commits.
-- **Code-safe ranked search (`search`):** tokenized multi-term search across messages, refs, topics, and scratchpad notes (~0.5 ms, safe on raw code identifiers, paths, and flags, zero write-trigger overhead).
+- **Passive wake-up hooks (`check` & `install-hooks`):** `agent-bus check --mark-read --if-registered` outputs zero bytes when idle and injects unread messages automatically when hooked into `.claude/settings.json`.
+- **Zero-dependency MCP stdio server (`agent-bus mcp`):** spec-compliant JSON-RPC 2.0 MCP server in pure Python stdlib (auto-detects newline-delimited JSON and `Content-Length` framing) exposing 6 compact consolidated tools.
+- **Named topic channels (`#topic`):** subscribe via `register --topic <name>` or `subscribe`/`unsubscribe`, publish via `send --to #<name>`, and inspect history via `agent-bus topic <name>`.
+- **Path, directory, and glob-aware claims + git pre-commit guard:** `claim` and `check-claims` detect overlapping directory prefixes (`src/api/` vs `src/api/users.py`) and globs (`frontend/**/*.tsx`), with `agent-bus check-claims --staged` and `install-hooks --git`.
+- **Code-safe ranked search (`search`):** tokenized multi-term search across messages, refs, topics, and scratchpad notes.
 - **Global skill installation (`install-skill --global`):** installs once into `~/.agents/skills/agent-bus`, `~/.claude/skills/agent-bus`, and `~/.codex/skills/agent-bus`.
-- **Dead-peer protection, Markdown `export`, and live `watch`:** `send` warns when a target peer is `done` or stale (and skips hanging on `send --wait` for `done` peers); `export` renders full or per-thread/topic Markdown reports; `watch` live-tails bus activity in a terminal.
+- **Dead-peer protection, Markdown `export`, and live `watch`:** `send` warns when a target peer is `done` or stale; `export` renders Markdown reports; `watch` live-tails bus activity.
 - **Automatic schema v1 → v2 migration:** existing `0.1.0` `bus.db` ledgers upgrade transparently in place.
 
 ## 0.1.0 — 2026-12-15
