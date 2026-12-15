@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.3 — 2026-12-15
+
+- **Documentation:** simplified the README and added a concrete `agent-bus export` example showing a live multi-agent scratchpad and threaded request/reply exchange.
+
 ## 0.2.2 — 2026-12-15
 
 - **Documentation & PyPI metadata:** updated the README architectural comparison to evaluate specifically against local cross-agent coding coordination designs (SQLite-WAL MCP agent mailers/buses, PID-socket & JSONL-spool peer bridges, and local broker/daemon buses), documented the open-protocol vs private-socket trade-off, and switched README links to absolute GitHub URLs so they resolve cleanly on PyPI.
