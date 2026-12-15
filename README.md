@@ -31,9 +31,9 @@ Multi-agent features inside a single IDE or CLI only coordinate agents from that
 ### Option 1: Install as a CLI tool (`uv` / `pipx` / `pip`)
 
 ```bash
-uv tool install git+https://github.com/nikklavzar/agent-bus
+uv tool install git+https://github.com/nikklav/agent-bus
 # or
-pip install git+https://github.com/nikklavzar/agent-bus
+pip install git+https://github.com/nikklav/agent-bus
 ```
 
 ### Option 2: Vendor as a single zero-dependency script
@@ -41,7 +41,7 @@ pip install git+https://github.com/nikklavzar/agent-bus
 `src/agent_bus/cli.py` is completely self-contained:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nikklavzar/agent-bus/main/src/agent_bus/cli.py \
+curl -fsSL https://raw.githubusercontent.com/nikklav/agent-bus/main/src/agent_bus/cli.py \
   -o scripts/agent-bus && chmod +x scripts/agent-bus
 ```
 
