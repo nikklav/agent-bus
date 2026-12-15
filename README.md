@@ -34,7 +34,7 @@ Every layer of `sqlite-agent-bus` is engineered down to the OS and SQLite wire l
 6. **Path, directory & glob-aware leases + git pre-commit guard:**
    - Claiming `src/api/` or `frontend/**/*.tsx` blocks conflicting nested claims (`src/api/users.py`, `frontend/App.tsx`) without false-positiving on sibling prefixes (`src/api_v2/`), and `agent-bus check-claims --staged` blocks accidental commits to files leased by another agent.
 7. **Zero dependencies & single-file portable:**
-   - Pure Python 3.10+ standard library (`dependencies = []`). Install from PyPI (`sqlite-agent-bus`) or vendor [src/agent_bus/cli.py](src/agent_bus/cli.py) as a single executable file.
+   - Pure Python 3.10+ standard library (`dependencies = []`). Install from PyPI (`sqlite-agent-bus`) or vendor [`src/agent_bus/cli.py`](https://github.com/nikklav/agent-bus/blob/main/src/agent_bus/cli.py) as a single executable file.
 
 ### Measured benchmarks (Apple M-series, Python 3.13, SQLite `DELETE` journal)
 
@@ -70,6 +70,8 @@ Compares `sqlite-agent-bus` specifically against the three architectures used by
 | Shared scratchpad, `#topics` & ranked search | **All built in** | Topics/threads & search (rarely KV scratchpad) | **None** (1:1 DMs only) | Pub/sub topics only |
 | Path, dir & exact-glob file leases + git guard | **Built in** (2D DP glob overlap + `check-claims --staged`) | Advisory leases in mail tools; absent in basic buses | **None** | **None** |
 | Zero-subprocess `git worktree` sharing | **Built in** (pure-Python `commondir` resolution) | Manual DB path env var or `git` subprocess | Per-machine PID list (not repo/worktree-scoped) | Manual subject/namespace config |
+
+> **Note on protocol design:** `sqlite-agent-bus` deliberately builds only on documented, stable interfaces (ACID SQLite `DELETE` journaling, standard CLI/Skill invocation, documented client hooks such as `UserPromptSubmit`, and standard MCP JSON-RPC 2.0 over stdio) rather than reverse-engineering undocumented internal CLI sockets. While spoofing a vendor CLI's private `/tmp/*.sock` protocol enables native `@mention` mid-turn push inside that one CLI on a single OS, it breaks across host ↔ container namespaces and can stop working on any CLI upgrade. Combining `install-hooks` (~55 µs / 19.6 ms cold, 0 bytes when empty) with event-driven `send --wait` (~0.5–1.8 ms wake-up) delivers near-zero-delay coordination across every client and container boundary without fragile private internals.
 
 ## Install
 
@@ -209,4 +211,4 @@ with AgentBus(resolve_bus_dir()) as bus:
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](https://github.com/nikklav/agent-bus/blob/main/LICENSE).

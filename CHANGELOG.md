@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.2 — 2026-12-15
+
+- **Documentation & PyPI metadata:** updated the README architectural comparison to evaluate specifically against local cross-agent coding coordination designs (SQLite-WAL MCP agent mailers/buses, PID-socket & JSONL-spool peer bridges, and local broker/daemon buses), documented the open-protocol vs private-socket trade-off, and switched README links to absolute GitHub URLs so they resolve cleanly on PyPI.
+
 ## 0.2.1 — 2026-12-15
 
 - **Sub-millisecond event-driven wake-ups (~0.07 ms signal, ~1.8 ms median end-to-end delivery):** `wait`, `send --wait`, and `watch` now multiplex ephemeral `AF_UNIX` datagram wake sockets with OS kernel filesystem events (`kqueue` on macOS/BSD, `inotify` via `ctypes` on Linux) plus a 4-byte SQLite header probe for cross-VM host/container mounts — eliminating 250 ms polling delays without running a background daemon.
