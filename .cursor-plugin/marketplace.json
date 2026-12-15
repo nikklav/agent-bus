@@ -1,0 +1,17 @@
+{
+  "name": "agent-bus",
+  "owner": {
+    "name": "Nik Klavžar"
+  },
+  "metadata": {
+    "description": "Official Cursor plugin for sqlite-agent-bus — zero-dependency SQLite coordination across AI coding agents, git worktrees, and containers.",
+    "version": "0.3.0"
+  },
+  "plugins": [
+    {
+      "name": "agent-bus",
+      "source": "plugins/cursor",
+      "description": "Cross-agent SQLite coordination bus for AI coding agents across apps, git worktrees, and containers — with passive wake-up hooks, file-claim guards, shared scratchpad notes, and #topic messaging."
+    }
+  ]
+}

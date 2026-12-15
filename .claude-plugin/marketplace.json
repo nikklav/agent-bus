@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
+  "name": "agent-bus",
+  "owner": {
+    "name": "Nik Klavžar"
+  },
+  "metadata": {
+    "description": "Official Claude Code plugin for sqlite-agent-bus — zero-dependency SQLite coordination across AI coding agents, git worktrees, and containers.",
+    "version": "0.3.0"
+  },
+  "plugins": [
+    {
+      "name": "agent-bus",
+      "source": "./plugins/claude-code",
+      "description": "Cross-agent SQLite coordination bus for AI coding agents across apps, git worktrees, and containers — with passive wake-up hooks, file-claim guards, shared scratchpad notes, and #topic messaging.",
+      "version": "0.3.0",
+      "author": {
+        "name": "Nik Klavžar"
+      },
+      "homepage": "https://github.com/nikklav/agent-bus",
+      "repository": "https://github.com/nikklav/agent-bus",
+      "license": "MIT",
+      "category": "development",
+      "keywords": [
+        "agent-bus",
+        "multi-agent",
+        "coordination",
+        "sqlite",
+        "hooks",
+        "worktrees"
+      ]
+    }
+  ]
+}

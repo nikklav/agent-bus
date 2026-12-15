@@ -25,7 +25,7 @@ import os
 import sys
 import time
 
-__version__ = "0.2.3"
+__version__ = "0.3.0"
 
 _ASCII_LOWER_ALNUM = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
 _NAME_CHARS = _ASCII_LOWER_ALNUM | frozenset("_-")
@@ -1191,11 +1191,14 @@ def _staged_git_files(cwd: str | None = None) -> list[str]:
 class AgentBus:
     """SQLite-backed coordination store with thread-local persistent connections."""
 
-    def __init__(self, bus_dir: str | os.PathLike[str]) -> None:
+    def __init__(
+        self, bus_dir: str | os.PathLike[str], *, busy_timeout_ms: int = 15000
+    ) -> None:
         import threading
 
         self.bus_dir = os.fspath(bus_dir)
         self.db_path = os.path.join(self.bus_dir, "bus.db")
+        self._busy_timeout_ms = max(100, int(busy_timeout_ms))
         self._wait_dir = _wait_dir_for_db(self.db_path)
         self._local = threading.local()
         self._conn_lock = threading.Lock()
@@ -1233,19 +1236,20 @@ class AgentBus:
         """Open a fresh standalone SQLite connection (caller owns closing it)."""
         import sqlite3
 
-        os.makedirs(self.bus_dir, exist_ok=True)
+        if not os.path.isdir(self.bus_dir):
+            os.makedirs(self.bus_dir, exist_ok=True)
         # check_same_thread=False allows main-thread close() to tear down worker-thread connections cleanly;
         # each connection remains strictly thread-isolated in self._local during queries.
         conn = sqlite3.connect(
             self.db_path,
-            timeout=15.0,
+            timeout=self._busy_timeout_ms / 1000.0,
             isolation_level=None,
             cached_statements=128,
             check_same_thread=False,
         )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA busy_timeout = 15000")
+        conn.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms}")
         conn.execute("PRAGMA synchronous = NORMAL")
         return conn
 

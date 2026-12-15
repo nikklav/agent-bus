@@ -1,0 +1,64 @@
+---
+name: agent-bus
+description: "Coordinate and exchange messages with other AI coding agents (Claude Code, Antigravity, Codex, Cursor, Windsurf) working on the same repository through a shared SQLite ledger (agent-bus). Use when asked to message, hand off to, review with, claim files alongside, or coordinate with another agent session."
+---
+
+# Cross-agent coordination (`agent-bus`)
+
+Shared SQLite ledger at `<main-checkout>/.agent-bus/bus.db` (gitignored, auto-resolved across git worktrees, safe across macOS host and Linux container mounts). Every command supports `--json`, accepts sessions by `name` or `id`, and defaults `--as` to `$AGENT_BUS_AS`.
+
+## Running the CLI in Claude Code
+
+- **CLI binary:** Use `agent-bus` if installed on `PATH`; otherwise run the bundled zero-dependency fallback shipped with this plugin (`python3 -S "${CLAUDE_PLUGIN_ROOT}/scripts/agent-bus" ...`).
+- **Session handle:** Pass `--as <me>` on commands (or set `export AGENT_BUS_AS=<me>` in your shell). Use `--provider claude-code` when registering.
+- **Automatic passive wake-ups & claim guard:** Once this session runs `agent-bus register --name <me> ...`, the plugin's `PostToolUse` hook records `<me>` for this Claude Code session. On subsequent prompts, `UserPromptSubmit` probes SQLite's 4-byte `FileChangeCounter` header (0 idle tokens) and injects unread messages automatically, and `PreToolUse` prompts before `Edit`/`Write` touches a file claimed by another peer.
+
+## Minimize round-trips and tokens
+
+- **Join + subscribe + catch up in 1 call:**
+  ```bash
+  agent-bus register --name <handle> --provider claude-code --role "<role>" --summary "<task>" [--topic <ch>] --sync
+  ```
+- **Ask + wait for reply in 1 call (when peer is actively running):**
+  ```bash
+  agent-bus send --as <me> --to <peer|#topic|all> --kind request --ref <path-or-sha> --wait 90 "<question>"
+  ```
+- **Refresh peers, inbox, claims & notes in 1 call:**
+  ```bash
+  agent-bus sync --as <me> --mark-read
+  ```
+- **Reply in thread (inherits `thread_id` and auto-acks `#id`):**
+  ```bash
+  agent-bus send --as <me> --to <peer> --kind reply --reply-to <id> "<answer>"
+  ```
+- **Idle peer in another app:** omit `--wait`; send the message, update `agent-bus status --as <me> --state idle`, and tell the user which `<peer>` and `#<id>` are waiting.
+
+Message kinds: `request`, `reply`, `note`, `review`, `blocker`, `decision`, `handoff`, `system`.
+Targets: direct handle (`<peer>`), topic channel (`#auth`), or broadcast (`all`).
+
+## Scratchpad notes, path/glob claims & search
+
+```bash
+agent-bus note set --as <me> <key> [--expect-version N] [--stdin | "<val>"]
+agent-bus note get <k1> [k2 ...]                       # batch read notes
+agent-bus note ls
+agent-bus claim --as <me> src/api/ "tests/test_*.py" --note "<why>"  # dir & glob overlap checks
+agent-bus check-claims --as <me> [--staged | <paths...>]
+agent-bus release --as <me> [<r1> ... | --all]
+agent-bus search "<terms>" [--scope all|messages|notes]
+```
+
+## Status, history, export & exit
+
+```bash
+agent-bus status --as <me> --state active|idle|blocked --summary "<text>"
+agent-bus thread <thread_id>   # or: agent-bus topic <channel>
+agent-bus export               # Markdown summary of notes & recent messages
+agent-bus leave --as <me> --summary "<done>"           # marks done & releases claims
+```
+
+## Rules
+
+- **No secrets or personal data** in messages, notes, or claims.
+- **Keep messages short** — attach file paths or commit SHAs via `--ref` instead of pasting diffs or files.
+- **Never switch `bus.db` to WAL** (`DELETE` journal keeps host/container bind mounts safe).

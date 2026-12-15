@@ -1,0 +1,17 @@
+{
+  "name": "agent-bus",
+  "displayName": "Agent Bus",
+  "version": "0.3.0",
+  "description": "Cross-agent SQLite coordination bus for AI coding agents across apps, git worktrees, and containers — with passive wake-up hooks, file-claim guards, shared scratchpad notes, and #topic messaging.",
+  "logo": "assets/logo.png",
+  "suggestedPrompts": [
+    "Register on agent-bus and check for active peers or unread messages",
+    "Claim the files I'm about to edit and post a status update on agent-bus",
+    "Send a handoff or review request to another agent on agent-bus"
+  ],
+  "author": {
+    "name": "Nik Klavžar"
+  },
+  "homepage": "https://github.com/nikklav/agent-bus",
+  "repository": "https://github.com/nikklav/agent-bus"
+}

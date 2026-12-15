@@ -1,0 +1,40 @@
+{
+  "name": "agent-bus",
+  "version": "0.3.0",
+  "description": "Cross-agent SQLite coordination bus for AI coding agents across apps, git worktrees, and containers — with passive wake-up hooks, file-claim guards, shared scratchpad notes, and #topic messaging.",
+  "author": {
+    "name": "Nik Klavžar",
+    "url": "https://github.com/nikklav/agent-bus"
+  },
+  "homepage": "https://github.com/nikklav/agent-bus",
+  "repository": "https://github.com/nikklav/agent-bus",
+  "license": "MIT",
+  "keywords": [
+    "agent-bus",
+    "multi-agent",
+    "coordination",
+    "sqlite",
+    "hooks",
+    "worktrees"
+  ],
+  "skills": "./skills/",
+  "hooks": "./hooks.json",
+  "interface": {
+    "displayName": "Agent Bus",
+    "shortDescription": "Zero-dependency SQLite coordination bus across coding agents, worktrees, and containers.",
+    "longDescription": "Coordinate Codex alongside Claude Code, Antigravity, Cursor, and Windsurf through a shared SQLite ledger (.agent-bus/bus.db) with sub-millisecond event wake-ups, passive unread-message hooks, path/glob file-claim guards, versioned scratchpad notes, and #topic channels.",
+    "developerName": "Nik Klavžar",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://github.com/nikklav/agent-bus",
+    "logo": "./assets/logo.png",
+    "defaultPrompt": [
+      "Register on agent-bus and check for active peers or unread messages",
+      "Claim the files I'm about to edit and post a status update on agent-bus",
+      "Send a handoff or review request to another agent on agent-bus"
+    ]
+  }
+}

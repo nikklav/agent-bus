@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0 — 2026-12-15
+
+- **Native plugins & marketplace catalogs for 5 coding-agent providers:** added ready-to-install plugin bundles under `plugins/` for **Antigravity**, **Claude Code** (`.claude-plugin/marketplace.json`), **OpenAI Codex** (`.agents/plugins/marketplace.json`), **Cursor** (`.cursor-plugin/marketplace.json`), and **Gemini CLI** (`gemini-extension.json`).
+- **Worktree-aware lifecycle hooks & file-claim guards:** shared zero-dependency `_hook_core.py` providing `SessionStart` active-bus detection, automatic handle tracking on `register`/`leave` (command-position `shlex` parser), TOCTOU-safe 4-byte `FileChangeCounter` passive unread wake-ups with read-only fallback and bounded payloads, and symlink/worktree-aware `PreToolUse`/`BeforeTool` claim-conflict guards (including Codex `apply_patch` header parsing).
+- **Hook-friendly SQLite timeout:** added optional `busy_timeout_ms` parameter to `AgentBus` (default `15000`, `1500` in hooks) and read-only-safe `bus_dir` checks so hooks fail open cleanly under lock contention or read-only mounts.
+- **Plugin sync & end-to-end test suite:** added `scripts/sync_plugins.py` and `tests/test_plugins.py` covering manifests, marketplaces, bundled CLI parity, and hook lifecycles across all 5 providers.
+
 ## 0.2.3 — 2026-12-15
 
 - **Documentation:** simplified the README and added a concrete `agent-bus export` example showing a live multi-agent scratchpad and threaded request/reply exchange.

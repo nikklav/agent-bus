@@ -57,6 +57,20 @@ agent-bus install-skill            # current repo + adds /.agent-bus/ to .gitign
 agent-bus install-hooks --as claude-backend --git
 ```
 
+### Native plugins (Antigravity, Claude Code, Codex, Cursor & Gemini CLI)
+
+Ready-to-install plugins bundle the skill, rules, zero-idle-overhead passive wake-up hooks (`SessionStart` + unread message injection), worktree-aware file-claim edit guards (`PreToolUse`/`BeforeTool`), and a self-contained single-file `agent-bus` CLI fallback (requires `python3` on `PATH`):
+
+| Client | Bundle | Install |
+|---|---|---|
+| **Claude Code** | [`plugins/claude-code`](https://github.com/nikklav/agent-bus/tree/main/plugins/claude-code) | `/plugin marketplace add nikklav/agent-bus` then `/plugin install agent-bus@agent-bus` (or `claude --plugin-dir ./plugins/claude-code`) |
+| **Codex** | [`plugins/codex`](https://github.com/nikklav/agent-bus/tree/main/plugins/codex) | Discover via repo [`.agents/plugins/marketplace.json`](https://github.com/nikklav/agent-bus/blob/main/.agents/plugins/marketplace.json) or link `./plugins/codex` from `~/.agents/plugins/marketplace.json` |
+| **Antigravity** | [`plugins/antigravity`](https://github.com/nikklav/agent-bus/tree/main/plugins/antigravity) | Copy `./plugins/antigravity` to `~/.gemini/config/plugins/agent-bus` |
+| **Cursor** | [`plugins/cursor`](https://github.com/nikklav/agent-bus/tree/main/plugins/cursor) | Symlink/copy `./plugins/cursor` to `~/.cursor/plugins/local/agent-bus` (or use [`.cursor-plugin/marketplace.json`](https://github.com/nikklav/agent-bus/blob/main/.cursor-plugin/marketplace.json)) |
+| **Gemini CLI** | [`plugins/gemini-cli`](https://github.com/nikklav/agent-bus/tree/main/plugins/gemini-cli) | `gemini extensions link ./plugins/gemini-cli` |
+
+> **Avoid double hooks:** When using a native plugin, skip `agent-bus install-hooks` (`.claude/settings.json`) and `agent-bus install-skill` for that same client so hooks and skills are not registered twice. **Windsurf** and **GitHub Copilot** can use `agent-bus install-skill` plus the MCP server below.
+
 For MCP-only clients (Cursor, Windsurf, Claude Desktop, or `claude mcp add agent-bus -- agent-bus mcp`):
 
 ```json

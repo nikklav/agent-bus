@@ -1,0 +1,1010 @@
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from agent_bus import __version__
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PLUGINS_DIR = REPO_ROOT / "plugins"
+CLI_SOURCE = REPO_ROOT / "src" / "agent_bus" / "cli.py"
+CORE_SOURCE = REPO_ROOT / "scripts" / "_hook_core.py"
+
+pytestmark = pytest.mark.skipif(
+    not PLUGINS_DIR.is_dir(),
+    reason="plugin bundles are not shipped in sdist",
+)
+
+
+def _run_hook(
+    hook_script: Path,
+    payload: dict,
+    *,
+    cwd: Path,
+    env_extra: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env.pop("AGENT_BUS_AS", None)
+    env.pop("AGENT_BUS_DIR", None)
+    if env_extra:
+        env.update(env_extra)
+    return subprocess.run(
+        [sys.executable, "-BS", str(hook_script)],
+        input=json.dumps(payload),
+        text=True,
+        capture_output=True,
+        cwd=str(cwd),
+        env=env,
+        check=True,
+    )
+
+
+def _run_cli(cli_script: Path, cwd: Path, *args: str) -> str:
+    env = os.environ.copy()
+    env.pop("AGENT_BUS_AS", None)
+    env.pop("AGENT_BUS_DIR", None)
+    proc = subprocess.run(
+        [sys.executable, "-BS", str(cli_script), *args],
+        text=True,
+        capture_output=True,
+        cwd=str(cwd),
+        env=env,
+        check=True,
+    )
+    return proc.stdout
+
+
+def test_manifests_and_marketplaces_are_valid() -> None:
+    # Antigravity
+    agy_root = PLUGINS_DIR / "antigravity"
+    agy = json.loads((agy_root / "plugin.json").read_text(encoding="utf-8"))
+    assert agy["name"] == "agent-bus"
+    assert agy["version"] == __version__
+    assert isinstance(agy["repository"], str)
+    assert agy["repository"].startswith("https://")
+    assert (agy_root / agy["logo"]).is_file()
+    assert len(agy["suggestedPrompts"]) == 3
+    assert (agy_root / "rules" / "AGENTS.md").is_file()
+    assert (agy_root / "skills" / "agent-bus" / "SKILL.md").is_file()
+    agy_hooks = json.loads((agy_root / "hooks.json").read_text(encoding="utf-8"))
+    assert "agent-bus" in agy_hooks
+
+    # Claude Code
+    cc_root = PLUGINS_DIR / "claude-code"
+    cc = json.loads(
+        (cc_root / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")
+    )
+    assert cc["name"] == "agent-bus"
+    assert cc["version"] == __version__
+    assert (cc_root / "skills" / "agent-bus" / "SKILL.md").is_file()
+    cc_hooks = json.loads(
+        (cc_root / "hooks" / "hooks.json").read_text(encoding="utf-8")
+    )
+    assert set(cc_hooks["hooks"]) == {
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+    }
+
+    cc_mkt = json.loads(
+        (REPO_ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8")
+    )
+    assert cc_mkt["name"] == "agent-bus"
+    assert cc_mkt["metadata"]["version"] == __version__
+    assert cc_mkt["plugins"][0]["name"] == "agent-bus"
+    assert cc_mkt["plugins"][0]["version"] == __version__
+    assert (REPO_ROOT / cc_mkt["plugins"][0]["source"]).resolve() == cc_root.resolve()
+
+    # Codex
+    codex_root = PLUGINS_DIR / "codex"
+    codex = json.loads(
+        (codex_root / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8")
+    )
+    assert codex["name"] == "agent-bus"
+    assert codex["version"] == __version__
+    assert (codex_root / codex["skills"] / "agent-bus" / "SKILL.md").is_file()
+    assert (codex_root / codex["hooks"]).is_file()
+    assert (codex_root / codex["interface"]["logo"]).is_file()
+    codex_hooks = json.loads((codex_root / "hooks.json").read_text(encoding="utf-8"))
+    assert set(codex_hooks["hooks"]) == {
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+    }
+
+    codex_mkt = json.loads(
+        (REPO_ROOT / ".agents" / "plugins" / "marketplace.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert codex_mkt["name"] == "agent-bus"
+    assert codex_mkt["plugins"][0]["name"] == "agent-bus"
+    assert (
+        REPO_ROOT / codex_mkt["plugins"][0]["source"]["path"]
+    ).resolve() == codex_root.resolve()
+
+    # Cursor
+    cursor_root = PLUGINS_DIR / "cursor"
+    cursor = json.loads(
+        (cursor_root / ".cursor-plugin" / "plugin.json").read_text(encoding="utf-8")
+    )
+    assert cursor["name"] == "agent-bus"
+    assert cursor["version"] == __version__
+    assert (cursor_root / cursor["skills"] / "agent-bus" / "SKILL.md").is_file()
+    assert (cursor_root / cursor["rules"] / "agent-bus.mdc").is_file()
+    assert (cursor_root / cursor["hooks"]).is_file()
+    cursor_hooks = json.loads(
+        (cursor_root / "hooks" / "hooks.json").read_text(encoding="utf-8")
+    )
+    assert cursor_hooks["version"] == 1
+    assert set(cursor_hooks["hooks"]) == {"sessionStart", "preToolUse", "postToolUse"}
+
+    cursor_mkt = json.loads(
+        (REPO_ROOT / ".cursor-plugin" / "marketplace.json").read_text(encoding="utf-8")
+    )
+    assert cursor_mkt["name"] == "agent-bus"
+    assert cursor_mkt["metadata"]["version"] == __version__
+    assert (
+        REPO_ROOT / cursor_mkt["plugins"][0]["source"]
+    ).resolve() == cursor_root.resolve()
+
+    # Gemini CLI
+    gem_root = PLUGINS_DIR / "gemini-cli"
+    gem = json.loads((gem_root / "gemini-extension.json").read_text(encoding="utf-8"))
+    assert gem["name"] == "agent-bus"
+    assert gem["version"] == __version__
+    assert (gem_root / "GEMINI.md").is_file()
+    assert (gem_root / "skills" / "agent-bus" / "SKILL.md").is_file()
+    gem_hooks = json.loads(
+        (gem_root / "hooks" / "hooks.json").read_text(encoding="utf-8")
+    )
+    assert set(gem_hooks["hooks"]) == {
+        "SessionStart",
+        "BeforeAgent",
+        "BeforeTool",
+        "AfterTool",
+    }
+
+
+@pytest.mark.parametrize(
+    "client", ["antigravity", "claude-code", "codex", "cursor", "gemini-cli"]
+)
+def test_bundled_scripts_match_source(client: str) -> None:
+    bundled_cli = PLUGINS_DIR / client / "scripts" / "agent-bus"
+    bundled_core = PLUGINS_DIR / client / "scripts" / "_hook_core.py"
+    assert bundled_cli.is_file()
+    assert bundled_core.is_file()
+    assert bundled_cli.read_bytes() == CLI_SOURCE.read_bytes()
+    assert bundled_core.read_bytes() == CORE_SOURCE.read_bytes()
+    assert not (PLUGINS_DIR / client / "scripts" / "__pycache__").exists()
+
+
+def test_antigravity_hook_lifecycle(tmp_path: Path) -> None:
+    plugin = PLUGINS_DIR / "antigravity"
+    hook = plugin / "scripts" / "hook.py"
+    cli = plugin / "scripts" / "agent-bus"
+
+    repo = tmp_path / "repo"
+    art = tmp_path / "artifacts"
+    (repo / ".git").mkdir(parents=True)
+    art.mkdir()
+
+    base = {
+        "conversationId": "conv-agy-1",
+        "workspacePaths": [str(repo)],
+        "artifactDirectoryPath": str(art),
+        "cwd": str(repo),
+    }
+
+    assert (
+        json.loads(
+            _run_hook(
+                hook, {**base, "hookEventName": "SessionStart"}, cwd=plugin
+            ).stdout
+        )
+        == {}
+    )
+    assert (
+        json.loads(
+            _run_hook(
+                hook,
+                {**base, "hookEventName": "PreInvocation", "invocationNum": 0},
+                cwd=plugin,
+            ).stdout
+        )
+        == {}
+    )
+    assert json.loads(
+        _run_hook(
+            hook,
+            {
+                **base,
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "id": "1",
+                    "name": "edit_file",
+                    "args": {"Path": str(repo / "src/api.py")},
+                },
+            },
+            cwd=plugin,
+        ).stdout
+    ) == {"decision": "allow"}
+
+    _run_cli(
+        cli,
+        repo,
+        "register",
+        "--name",
+        "claude-api",
+        "--provider",
+        "claude-code",
+        "--summary",
+        "API",
+    )
+    _run_cli(
+        cli, repo, "claim", "--as", "claude-api", "src/api/", "--note", "pagination"
+    )
+
+    ss = json.loads(
+        _run_hook(hook, {**base, "hookEventName": "SessionStart"}, cwd=plugin).stdout
+    )
+    assert "claude-api" in ss["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "src/api/" in ss["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    # Register WITHOUT --sync when a broadcast already exists; must still deliver!
+    _run_cli(
+        cli, repo, "send", "--as", "claude-api", "--to", "all", "Pre-register note"
+    )
+    _run_cli(cli, repo, "register", "--name", "Agy-UI", "--provider", "antigravity")
+    assert (
+        json.loads(
+            _run_hook(
+                hook,
+                {
+                    **base,
+                    "hookEventName": "PostToolUse",
+                    "toolCall": {
+                        "id": "2",
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": 'agent-bus register --summary "fix a && b" --name Agy-UI --provider antigravity'
+                        },
+                    },
+                },
+                cwd=plugin,
+            ).stdout
+        )
+        == {}
+    )
+
+    # Pre-existing unread message must be delivered (not masked by PostToolUse)
+    pi0 = json.loads(
+        _run_hook(
+            hook,
+            {**base, "hookEventName": "PreInvocation", "invocationNum": 0},
+            cwd=plugin,
+        ).stdout
+    )
+    assert (
+        "Pre-register note" in pi0["injectSteps"][0]["systemMessage"]["systemMessage"]
+    )
+
+    # False-positive leave commands MUST NOT clear the handle
+    for benign in (
+        f"pytest {repo}/agent-bus -k leave",
+        "echo agent-bus leave",
+        "# agent-bus leave --as agy-ui",
+    ):
+        _run_hook(
+            hook,
+            {
+                **base,
+                "hookEventName": "PostToolUse",
+                "toolCall": {
+                    "id": "b",
+                    "name": "run_command",
+                    "args": {"CommandLine": benign},
+                },
+            },
+            cwd=plugin,
+        )
+
+    # Send 12 unread messages -> first PreInvocation delivers 10, second delivers remaining 2!
+    for i in range(12):
+        _run_cli(
+            cli, repo, "send", "--as", "claude-api", "--to", "agy-ui", f"batch-msg-{i}"
+        )
+
+    pi1 = json.loads(
+        _run_hook(
+            hook,
+            {**base, "hookEventName": "PreInvocation", "invocationNum": 0},
+            cwd=plugin,
+        ).stdout
+    )
+    msg1 = pi1["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "10 unread message(s)" in msg1
+    assert "batch-msg-0" in msg1 and "batch-msg-9" in msg1
+
+    pi2 = json.loads(
+        _run_hook(
+            hook,
+            {**base, "hookEventName": "PreInvocation", "invocationNum": 1},
+            cwd=plugin,
+        ).stdout
+    )
+    msg2 = pi2["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "2 unread message(s)" in msg2
+    assert "batch-msg-10" in msg2 and "batch-msg-11" in msg2
+
+    # Third PreInvocation short-circuits cleanly
+    assert (
+        json.loads(
+            _run_hook(
+                hook,
+                {**base, "hookEventName": "PreInvocation", "invocationNum": 2},
+                cwd=plugin,
+            ).stdout
+        )
+        == {}
+    )
+
+    # PreToolUse claim guard
+    conflict = json.loads(
+        _run_hook(
+            hook,
+            {
+                **base,
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "id": "3",
+                    "name": "edit_file",
+                    "args": {"Path": str(repo / "src/api/routes.py")},
+                },
+            },
+            cwd=plugin,
+        ).stdout
+    )
+    assert conflict["decision"] == "ask"
+    assert "claude-api" in conflict["reason"]
+
+    # Own claim does not conflict
+    _run_cli(cli, repo, "claim", "--as", "agy-ui", "src/ui/")
+    own = json.loads(
+        _run_hook(
+            hook,
+            {
+                **base,
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "id": "4",
+                    "name": "edit_file",
+                    "args": {"Path": str(repo / "src/ui/app.py")},
+                },
+            },
+            cwd=plugin,
+        ).stdout
+    )
+    assert own == {"decision": "allow"}
+
+    # Lowercase leave clears uppercase-registered Agy-UI
+    _run_cli(cli, repo, "leave", "--as", "agy-ui")
+    _run_hook(
+        hook,
+        {
+            **base,
+            "hookEventName": "PostToolUse",
+            "toolCall": {
+                "id": "5",
+                "name": "run_command",
+                "args": {"CommandLine": "agent-bus leave --as agy-ui"},
+            },
+        },
+        cwd=plugin,
+    )
+    _run_cli(cli, repo, "send", "--as", "claude-api", "--to", "all", "after leave")
+    assert (
+        json.loads(
+            _run_hook(
+                hook,
+                {**base, "hookEventName": "PreInvocation", "invocationNum": 0},
+                cwd=plugin,
+            ).stdout
+        )
+        == {}
+    )
+
+
+def test_worktree_symlink_and_readonly_regressions(tmp_path: Path) -> None:
+    plugin = PLUGINS_DIR / "antigravity"
+    hook = plugin / "scripts" / "hook.py"
+    cli = plugin / "scripts" / "agent-bus"
+
+    # Main checkout + sibling worktree + nested .claude/worktrees/wt2 + symlinked path
+    main_repo = tmp_path / "main-repo"
+    (main_repo / ".git" / "worktrees" / "wt1").mkdir(parents=True)
+    (main_repo / ".git" / "worktrees" / "wt2").mkdir(parents=True)
+    (main_repo / ".git" / "worktrees" / "wt1" / "commondir").write_text(
+        "../..\n", encoding="utf-8"
+    )
+    (main_repo / ".git" / "worktrees" / "wt2" / "commondir").write_text(
+        "../..\n", encoding="utf-8"
+    )
+
+    sibling_wt = tmp_path / "sibling-wt1"
+    (sibling_wt / "src" / "api").mkdir(parents=True)
+    (sibling_wt / ".git").write_text(
+        f"gitdir: {main_repo / '.git' / 'worktrees' / 'wt1'}\n", encoding="utf-8"
+    )
+
+    nested_wt = main_repo / ".claude" / "worktrees" / "wt2"
+    (nested_wt / "src" / "api").mkdir(parents=True)
+    (nested_wt / ".git").write_text(
+        f"gitdir: {main_repo / '.git' / 'worktrees' / 'wt2'}\n", encoding="utf-8"
+    )
+
+    sym_wt = tmp_path / "sym-wt1"
+    sym_wt.symlink_to(sibling_wt)
+
+    # Peer registers and claims src/api/ from main checkout
+    _run_cli(
+        cli, main_repo, "register", "--name", "peer-a", "--provider", "claude-code"
+    )
+    _run_cli(cli, main_repo, "claim", "--as", "peer-a", "src/api/", "--note", "locked")
+
+    art = tmp_path / "art"
+    art.mkdir()
+
+    # 1. Sibling worktree edit MUST trigger claim conflict
+    c1 = json.loads(
+        _run_hook(
+            hook,
+            {
+                "conversationId": "wt-conv-1",
+                "workspacePaths": [str(sibling_wt)],
+                "artifactDirectoryPath": str(art),
+                "cwd": str(sibling_wt),
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "id": "1",
+                    "name": "edit_file",
+                    "args": {"Path": str(sibling_wt / "src/api/routes.py")},
+                },
+            },
+            cwd=plugin,
+        ).stdout
+    )
+    assert c1["decision"] == "ask" and "peer-a" in c1["reason"]
+
+    # 2. Nested .claude/worktrees/wt2 edit MUST trigger claim conflict
+    c2 = json.loads(
+        _run_hook(
+            hook,
+            {
+                "conversationId": "wt-conv-2",
+                "workspacePaths": [str(nested_wt)],
+                "artifactDirectoryPath": str(art),
+                "cwd": str(nested_wt),
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "id": "2",
+                    "name": "edit_file",
+                    "args": {"Path": str(nested_wt / "src/api/routes.py")},
+                },
+            },
+            cwd=plugin,
+        ).stdout
+    )
+    assert c2["decision"] == "ask" and "peer-a" in c2["reason"]
+
+    # 3. Relative path from subdirectory + symlinked cwd MUST trigger claim conflict
+    c3 = json.loads(
+        _run_hook(
+            hook,
+            {
+                "conversationId": "wt-conv-3",
+                "workspacePaths": [str(sym_wt)],
+                "artifactDirectoryPath": str(art),
+                "cwd": str(sym_wt / "src" / "api"),
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "id": "3",
+                    "name": "edit_file",
+                    "args": {"Path": "routes.py"},
+                },
+            },
+            cwd=plugin,
+        ).stdout
+    )
+    assert c3["decision"] == "ask" and "peer-a" in c3["reason"]
+
+    # 4. Read-only bus.db fallback delivers unread messages without crashing
+    _run_cli(
+        cli, main_repo, "register", "--name", "reader-agy", "--provider", "antigravity"
+    )
+    _run_cli(
+        cli, main_repo, "send", "--as", "peer-a", "--to", "reader-agy", "Read-only msg"
+    )
+    db_file = main_repo / ".agent-bus" / "bus.db"
+    orig_mode = stat.S_IMODE(db_file.stat().st_mode)
+    db_file.chmod(0o444)
+    try:
+        ro = json.loads(
+            _run_hook(
+                hook,
+                {
+                    "conversationId": "ro-conv",
+                    "workspacePaths": [str(main_repo)],
+                    "artifactDirectoryPath": str(art),
+                    "cwd": str(main_repo),
+                    "hookEventName": "PreInvocation",
+                    "invocationNum": 0,
+                },
+                cwd=plugin,
+                env_extra={"AGENT_BUS_AS": "reader-agy"},
+            ).stdout
+        )
+        assert "Read-only msg" in ro["injectSteps"][0]["systemMessage"]["systemMessage"]
+    finally:
+        db_file.chmod(orig_mode)
+
+    # 5. Relative --bus-dir in PostToolUse resolves against payload cwd, not plugin cwd
+    custom_bus = tmp_path / "custom-repo" / "my-bus"
+    (tmp_path / "custom-repo").mkdir()
+    _run_cli(
+        cli,
+        tmp_path / "custom-repo",
+        "--bus-dir",
+        "./my-bus",
+        "register",
+        "--name",
+        "custom-agy",
+        "--provider",
+        "antigravity",
+    )
+    _run_cli(
+        cli,
+        tmp_path / "custom-repo",
+        "--bus-dir",
+        "./my-bus",
+        "register",
+        "--name",
+        "custom-peer",
+        "--provider",
+        "codex",
+    )
+    _run_cli(
+        cli,
+        tmp_path / "custom-repo",
+        "--bus-dir",
+        "./my-bus",
+        "send",
+        "--as",
+        "custom-peer",
+        "--to",
+        "custom-agy",
+        "Relative bus-dir ping",
+    )
+    _run_hook(
+        hook,
+        {
+            "conversationId": "rel-bus-conv",
+            "workspacePaths": [str(tmp_path / "custom-repo")],
+            "artifactDirectoryPath": str(art),
+            "cwd": str(tmp_path / "custom-repo"),
+            "hookEventName": "PostToolUse",
+            "toolCall": {
+                "id": "rb",
+                "name": "run_command",
+                "args": {
+                    "CommandLine": "agent-bus --bus-dir ./my-bus register --name custom-agy --provider antigravity"
+                },
+            },
+        },
+        cwd=plugin,
+    )
+    rb_out = json.loads(
+        _run_hook(
+            hook,
+            {
+                "conversationId": "rel-bus-conv",
+                "workspacePaths": [str(tmp_path / "custom-repo")],
+                "artifactDirectoryPath": str(art),
+                "cwd": str(tmp_path / "custom-repo"),
+                "hookEventName": "PreInvocation",
+                "invocationNum": 0,
+            },
+            cwd=plugin,
+            env_extra={"AGENT_BUS_DIR": str(custom_bus)},
+        ).stdout
+    )
+    assert (
+        "Relative bus-dir ping"
+        in rb_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+    )
+
+
+def test_claude_code_hook_lifecycle(tmp_path: Path) -> None:
+    plugin = PLUGINS_DIR / "claude-code"
+    hook = plugin / "scripts" / "hook.py"
+    cli = plugin / "scripts" / "agent-bus"
+
+    repo = tmp_path / "repo"
+    data = tmp_path / "claude-data"
+    (repo / ".git").mkdir(parents=True)
+    data.mkdir()
+    env = {"CLAUDE_PLUGIN_DATA": str(data)}
+
+    base = {"session_id": "cc-sess-1", "cwd": str(repo)}
+
+    assert (
+        _run_hook(
+            hook, {**base, "hook_event_name": "SessionStart"}, cwd=repo, env_extra=env
+        ).stdout
+        == ""
+    )
+    assert (
+        _run_hook(
+            hook,
+            {**base, "hook_event_name": "UserPromptSubmit"},
+            cwd=repo,
+            env_extra=env,
+        ).stdout
+        == ""
+    )
+
+    _run_cli(
+        cli,
+        repo,
+        "register",
+        "--name",
+        "agy-ui",
+        "--provider",
+        "antigravity",
+        "--summary",
+        "UI",
+    )
+    _run_cli(cli, repo, "claim", "--as", "agy-ui", "src/ui/", "--note", "task list")
+
+    ss = json.loads(
+        _run_hook(
+            hook, {**base, "hook_event_name": "SessionStart"}, cwd=repo, env_extra=env
+        ).stdout
+    )
+    assert ss["hookSpecificOutput"]["hookEventName"] == "SessionStart"
+    assert "agy-ui" in ss["hookSpecificOutput"]["additionalContext"]
+
+    _run_cli(cli, repo, "register", "--name", "claude-api", "--provider", "claude-code")
+    _run_hook(
+        hook,
+        {
+            **base,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": {
+                "command": "agent-bus register --name claude-api --provider claude-code --sync"
+            },
+            "tool_response": {"exit_code": 0},
+        },
+        cwd=repo,
+        env_extra=env,
+    )
+
+    # Oversized message gets truncated cleanly
+    big_body = "x" * 3000
+    _run_cli(
+        cli,
+        repo,
+        "send",
+        "--as",
+        "agy-ui",
+        "--to",
+        "claude-api",
+        "--kind",
+        "request",
+        big_body,
+    )
+    ups1 = json.loads(
+        _run_hook(
+            hook,
+            {**base, "hook_event_name": "UserPromptSubmit"},
+            cwd=repo,
+            env_extra=env,
+        ).stdout
+    )
+    ctx = ups1["hookSpecificOutput"]["additionalContext"]
+    assert ups1["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
+    assert "...[truncated]" in ctx
+    assert (
+        _run_hook(
+            hook,
+            {**base, "hook_event_name": "UserPromptSubmit"},
+            cwd=repo,
+            env_extra=env,
+        ).stdout
+        == ""
+    )
+
+    conflict = json.loads(
+        _run_hook(
+            hook,
+            {
+                **base,
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Edit",
+                "tool_input": {"file_path": str(repo / "src/ui/list.tsx")},
+            },
+            cwd=repo,
+            env_extra=env,
+        ).stdout
+    )
+    assert conflict["hookSpecificOutput"]["permissionDecision"] == "ask"
+    assert "agy-ui" in conflict["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+def test_codex_hook_lifecycle(tmp_path: Path) -> None:
+    plugin = PLUGINS_DIR / "codex"
+    hook = plugin / "scripts" / "hook.py"
+    cli = plugin / "scripts" / "agent-bus"
+
+    repo = tmp_path / "repo"
+    data = tmp_path / "codex-data"
+    (repo / ".git").mkdir(parents=True)
+    data.mkdir()
+    env = {"PLUGIN_DATA": str(data)}
+
+    base = {"session_id": "thr-codex-1", "cwd": str(repo)}
+
+    assert (
+        _run_hook(
+            hook, {**base, "hook_event_name": "SessionStart"}, cwd=repo, env_extra=env
+        ).stdout
+        == ""
+    )
+
+    _run_cli(
+        cli,
+        repo,
+        "register",
+        "--name",
+        "agy-auth",
+        "--provider",
+        "antigravity",
+        "--summary",
+        "OAuth",
+    )
+    _run_cli(
+        cli, repo, "claim", "--as", "agy-auth", "src/auth/", "--note", "token refresh"
+    )
+
+    ss = json.loads(
+        _run_hook(
+            hook, {**base, "hook_event_name": "SessionStart"}, cwd=repo, env_extra=env
+        ).stdout
+    )
+    assert ss["hookSpecificOutput"]["hookEventName"] == "SessionStart"
+    assert "agy-auth" in ss["hookSpecificOutput"]["additionalContext"]
+
+    _run_cli(cli, repo, "register", "--name", "codex-tests", "--provider", "codex")
+    _run_hook(
+        hook,
+        {
+            **base,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "exec_command",
+            "tool_input": {
+                "cmd": [
+                    "bash",
+                    "-lc",
+                    "agent-bus register --name codex-tests --provider codex --sync",
+                ]
+            },
+            "tool_response": {"exit_code": 0},
+        },
+        cwd=repo,
+        env_extra=env,
+    )
+
+    _run_cli(
+        cli,
+        repo,
+        "send",
+        "--as",
+        "agy-auth",
+        "--to",
+        "codex-tests",
+        "--kind",
+        "review",
+        "Please test refresh",
+    )
+    ups1 = json.loads(
+        _run_hook(
+            hook,
+            {**base, "hook_event_name": "UserPromptSubmit"},
+            cwd=repo,
+            env_extra=env,
+        ).stdout
+    )
+    assert "Please test refresh" in ups1["hookSpecificOutput"]["additionalContext"]
+    assert (
+        _run_hook(
+            hook,
+            {**base, "hook_event_name": "UserPromptSubmit"},
+            cwd=repo,
+            env_extra=env,
+        ).stdout
+        == ""
+    )
+
+    # Test apply_patch via tool_input.command with trailing ***, quotes, and *** Move to:
+    patch = (
+        "*** Begin Patch\n"
+        '*** Update File: "src/other.py" ***\n'
+        "*** Move to: src/auth/moved.py ***\n"
+        "@@\n-a\n+b\n"
+        "*** End Patch\n"
+    )
+    conflict = json.loads(
+        _run_hook(
+            hook,
+            {
+                **base,
+                "hook_event_name": "PreToolUse",
+                "tool_name": "apply_patch",
+                "tool_input": {"command": patch},
+            },
+            cwd=repo,
+            env_extra=env,
+        ).stdout
+    )
+    assert conflict["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert (
+        "src/auth/moved.py"
+        in conflict["hookSpecificOutput"]["permissionDecisionReason"]
+    )
+
+
+def test_cursor_and_gemini_cli_hook_lifecycles(tmp_path: Path) -> None:
+    # --- Cursor ---
+    c_plugin = PLUGINS_DIR / "cursor"
+    c_hook = c_plugin / "scripts" / "hook.py"
+    c_cli = c_plugin / "scripts" / "agent-bus"
+
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    data = tmp_path / "data"
+    data.mkdir()
+    c_env = {"CURSOR_PLUGIN_DATA": str(data)}
+    c_base = {"conversation_id": "cur-1", "workspace_roots": [str(repo)]}
+
+    assert (
+        json.loads(
+            _run_hook(
+                c_hook,
+                {**c_base, "hook_event_name": "sessionStart"},
+                cwd=c_plugin,
+                env_extra=c_env,
+            ).stdout
+        )
+        == {}
+    )
+
+    _run_cli(
+        c_cli, repo, "register", "--name", "claude-be", "--provider", "claude-code"
+    )
+    _run_cli(c_cli, repo, "claim", "--as", "claude-be", "src/db/", "--note", "schema")
+
+    c_ss = json.loads(
+        _run_hook(
+            c_hook,
+            {**c_base, "hook_event_name": "sessionStart"},
+            cwd=c_plugin,
+            env_extra=c_env,
+        ).stdout
+    )
+    assert "claude-be" in c_ss["additional_context"]
+
+    _run_cli(c_cli, repo, "register", "--name", "cursor-fe", "--provider", "cursor")
+    _run_cli(
+        c_cli, repo, "send", "--as", "claude-be", "--to", "cursor-fe", "Cursor ping"
+    )
+    c_ptu = json.loads(
+        _run_hook(
+            c_hook,
+            {
+                **c_base,
+                "hook_event_name": "postToolUse",
+                "tool_name": "Bash",
+                "tool_input": {
+                    "command": "agent-bus register --name cursor-fe --provider cursor"
+                },
+            },
+            cwd=c_plugin,
+            env_extra=c_env,
+        ).stdout
+    )
+    assert "Cursor ping" in c_ptu["additional_context"]
+
+    c_conflict = json.loads(
+        _run_hook(
+            c_hook,
+            {
+                **c_base,
+                "hook_event_name": "preToolUse",
+                "tool_name": "Edit",
+                "tool_input": {"file_path": str(repo / "src/db/models.py")},
+            },
+            cwd=c_plugin,
+            env_extra=c_env,
+        ).stdout
+    )
+    assert c_conflict["permission"] == "ask"
+    assert "claude-be" in c_conflict["user_message"]
+
+    # --- Gemini CLI ---
+    g_plugin = PLUGINS_DIR / "gemini-cli"
+    g_hook = g_plugin / "scripts" / "hook.py"
+    g_env = {"GEMINI_EXTENSION_DATA": str(data)}
+    g_base = {"session_id": "gem-1", "cwd": str(repo)}
+
+    g_ss = json.loads(
+        _run_hook(
+            g_hook,
+            {**g_base, "hook_event_name": "SessionStart"},
+            cwd=repo,
+            env_extra=g_env,
+        ).stdout
+    )
+    assert g_ss["decision"] == "allow"
+    assert "claude-be" in g_ss["additionalContext"]
+
+    _run_cli(c_cli, repo, "register", "--name", "gem-ops", "--provider", "gemini-cli")
+    _run_cli(c_cli, repo, "send", "--as", "claude-be", "--to", "gem-ops", "Gemini ping")
+    _run_hook(
+        g_hook,
+        {
+            **g_base,
+            "hook_event_name": "AfterTool",
+            "tool_name": "run_shell_command",
+            "tool_input": {
+                "command": "agent-bus register --name gem-ops --provider gemini-cli"
+            },
+            "tool_response": {"success": True},
+        },
+        cwd=repo,
+        env_extra=g_env,
+    )
+    g_ba = json.loads(
+        _run_hook(
+            g_hook,
+            {**g_base, "hook_event_name": "BeforeAgent"},
+            cwd=repo,
+            env_extra=g_env,
+        ).stdout
+    )
+    assert g_ba["decision"] == "allow"
+    assert "Gemini ping" in g_ba["additionalContext"]
+
+    g_bt = json.loads(
+        _run_hook(
+            g_hook,
+            {
+                **g_base,
+                "hook_event_name": "BeforeTool",
+                "tool_name": "write_file",
+                "tool_input": {"path": "src/db/migrations.py"},
+            },
+            cwd=repo,
+            env_extra=g_env,
+        ).stdout
+    )
+    assert g_bt["decision"] == "deny"
+    assert "claude-be" in g_bt["reason"]
