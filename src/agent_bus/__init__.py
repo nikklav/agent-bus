@@ -1,6 +1,21 @@
 """Fast, zero-dependency SQLite coordination bus for cross-provider AI coding agents."""
 
-from agent_bus.cli import AgentBus, main, resolve_bus_dir
+from agent_bus.cli import (
+    AgentBus,
+    __version__,
+    install_hooks,
+    install_skill,
+    main,
+    resolve_bus_dir,
+    serve_mcp,
+)
 
-__all__ = ["AgentBus", "main", "resolve_bus_dir"]
-__version__ = "0.1.0"
+__all__ = [
+    "AgentBus",
+    "__version__",
+    "install_hooks",
+    "install_skill",
+    "main",
+    "resolve_bus_dir",
+    "serve_mcp",
+]

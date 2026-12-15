@@ -19,15 +19,20 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import posixpath
 import re
 import sqlite3
 import sys
 import time
 from datetime import datetime, timedelta, timezone
 
+__version__ = "0.2.0"
+
 UTC = timezone.utc
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+TOPIC_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,47}$")
+SCHEME_RE = re.compile(r"^([a-z][a-z0-9_-]*):(.*)$")
 VALID_STATUSES = ("active", "idle", "blocked", "done")
 VALID_KINDS = (
     "note",
@@ -40,8 +45,9 @@ VALID_KINDS = (
     "system",
 )
 DEFAULT_CLAIM_TTL = 1800
+STALE_WARN_SECONDS = 7200
 BUSY_RETRIES = 25
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 HEARTBEAT_SKIP_SECONDS = 30.0
 
 SCHEMA_STATEMENTS: tuple[str, ...] = (
@@ -65,6 +71,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     CREATE TABLE IF NOT EXISTS messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         thread_id TEXT NOT NULL,
+        topic TEXT NOT NULL DEFAULT '',
         reply_to INTEGER REFERENCES messages(id) ON DELETE SET NULL,
         from_session TEXT NOT NULL REFERENCES sessions(id),
         to_session TEXT REFERENCES sessions(id),
@@ -78,6 +85,16 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_messages_to_id ON messages(to_session, id)",
     "CREATE INDEX IF NOT EXISTS idx_messages_thread_id ON messages(thread_id, id)",
+    "CREATE INDEX IF NOT EXISTS idx_messages_topic_id ON messages(topic, id)",
+    """
+    CREATE TABLE IF NOT EXISTS subscriptions (
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        topic TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (session_id, topic)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_subscriptions_topic ON subscriptions(topic)",
     """
     CREATE TABLE IF NOT EXISTS notes (
         key TEXT PRIMARY KEY,
@@ -97,6 +114,17 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     )
     """,
 )
+
+VISIBILITY_SQL = """
+(
+    m.to_session = ?
+    OR (m.to_session IS NULL AND m.topic = '')
+    OR (m.topic != '' AND EXISTS (
+        SELECT 1 FROM subscriptions sub
+        WHERE sub.session_id = ? AND sub.topic = m.topic
+    ))
+)
+"""
 
 
 def _now() -> datetime:
@@ -211,6 +239,139 @@ def _validate_name(name: str) -> str:
     return cleaned
 
 
+def _validate_topic(raw: str) -> str:
+    cleaned = raw.strip().lower()
+    if cleaned.startswith("#"):
+        cleaned = cleaned[1:]
+    elif cleaned.startswith("topic:"):
+        cleaned = cleaned[6:]
+    if not TOPIC_RE.match(cleaned):
+        raise ValueError(
+            f"invalid topic {raw!r}: use 1-48 chars [a-z0-9._/-] starting with [a-z0-9]"
+        )
+    return cleaned
+
+
+def _parse_topic_target(to_ref: str) -> str | None:
+    cleaned = to_ref.strip()
+    if cleaned.startswith("#") or cleaned.lower().startswith("topic:"):
+        return _validate_topic(cleaned)
+    return None
+
+
+def _has_glob(val: str) -> bool:
+    return any(ch in val for ch in ("*", "?", "["))
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    out: list[str] = ["^"]
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                if i + 2 < n and pattern[i + 2] == "/":
+                    out.append("(?:.+/)?")
+                    i += 3
+                    continue
+                out.append(".*")
+                i += 2
+                continue
+            out.append("[^/]*")
+        elif ch == "?":
+            out.append("[^/]")
+        elif ch == "[":
+            end = pattern.find("]", i + 1)
+            if end != -1:
+                out.append(pattern[i : end + 1])
+                i = end + 1
+                continue
+            out.append(re.escape(ch))
+        else:
+            out.append(re.escape(ch))
+        i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def _norm_file_val(raw: str) -> str:
+    val = raw.strip().replace("\\", "/")
+    while val.startswith("./"):
+        val = val[2:]
+    val = val.rstrip("/")
+    if not val:
+        return "."
+    if _has_glob(val):
+        return val
+    return posixpath.normpath(val)
+
+
+def _split_resource(res: str) -> tuple[str, str]:
+    cleaned = res.strip()
+    m = SCHEME_RE.match(cleaned)
+    if m:
+        scheme, rest = m.group(1).lower(), m.group(2).strip()
+        if scheme == "file":
+            return "file", _norm_file_val(rest)
+        return scheme, rest
+    return "file", _norm_file_val(cleaned)
+
+
+def _static_dir_prefix(pattern: str) -> str:
+    parts: list[str] = []
+    for seg in pattern.split("/"):
+        if _has_glob(seg):
+            break
+        parts.append(seg)
+    return "/".join(parts)
+
+
+def resources_overlap(res_a: str, res_b: str) -> bool:
+    """Return True if two resource claims conflict (exact, directory prefix, or glob)."""
+    kind_a, val_a = _split_resource(res_a)
+    kind_b, val_b = _split_resource(res_b)
+    if kind_a != kind_b:
+        return False
+    if val_a == val_b:
+        return True
+    glob_a = _has_glob(val_a)
+    glob_b = _has_glob(val_b)
+    if glob_a and _glob_to_regex(val_a).match(val_b):
+        return True
+    if glob_b and _glob_to_regex(val_b).match(val_a):
+        return True
+    if kind_a == "file":
+        if not glob_a and not glob_b:
+            if val_a == "." or val_b == ".":
+                return True
+            return val_a.startswith(val_b + "/") or val_b.startswith(val_a + "/")
+        # Directory claim vs glob inside that directory (e.g. "src/api" vs "src/api/*.py").
+        if glob_a and not glob_b:
+            pref = _static_dir_prefix(val_a)
+            if val_b == "." or pref == val_b or pref.startswith(val_b + "/"):
+                return True
+            if _glob_to_regex(val_a).match(val_b + "/_probe"):
+                return True
+        if glob_b and not glob_a:
+            pref = _static_dir_prefix(val_b)
+            if val_a == "." or pref == val_a or pref.startswith(val_a + "/"):
+                return True
+            if _glob_to_regex(val_b).match(val_a + "/_probe"):
+                return True
+        if glob_a and glob_b:
+            pa, pb = _static_dir_prefix(val_a), _static_dir_prefix(val_b)
+            if (
+                not pa
+                or not pb
+                or pa == pb
+                or pa.startswith(pb + "/")
+                or pb.startswith(pa + "/")
+            ):
+                return True
+    return False
+
+
 def _dump_json(obj: object) -> str:
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
 
@@ -228,18 +389,34 @@ def _load_skill_text() -> str:
             with open(path, encoding="utf-8") as fh:
                 return fh.read()
     raise FileNotFoundError(
-        "bundled SKILL.md not found (reinstall agent-bus or copy skills/agent-bus/SKILL.md)"
+        "bundled SKILL.md not found (reinstall sqlite-agent-bus or copy skills/agent-bus/SKILL.md)"
     )
+
+
+def _ensure_rel_symlink(target_dir: str, link_parent: str, link_name: str) -> str:
+    os.makedirs(link_parent, exist_ok=True)
+    link_path = os.path.join(link_parent, link_name)
+    rel_target = os.path.relpath(target_dir, link_parent)
+    if os.path.islink(link_path):
+        if os.readlink(link_path) != rel_target:
+            os.unlink(link_path)
+            os.symlink(rel_target, link_path)
+    elif not os.path.exists(link_path):
+        os.symlink(rel_target, link_path)
+    return link_path
 
 
 def install_skill(
     *,
     repo_dir: str | None = None,
+    global_install: bool = False,
     link_claude: bool = True,
     update_gitignore: bool = True,
 ) -> dict:
-    """Install the agent-bus SKILL.md and .gitignore rule into a repository."""
-    if repo_dir:
+    """Install the agent-bus SKILL.md into a repository or globally (~/.agents/skills)."""
+    if global_install:
+        root = os.path.expanduser("~")
+    elif repo_dir:
         root = os.path.abspath(os.path.expanduser(repo_dir))
     else:
         _, common_git = _find_git_dirs()
@@ -255,19 +432,17 @@ def install_skill(
     claude_link: str | None = None
     if link_claude:
         claude_skills = os.path.join(root, ".claude", "skills")
-        os.makedirs(claude_skills, exist_ok=True)
-        link_path = os.path.join(claude_skills, "agent-bus")
-        rel_target = os.path.relpath(skill_dir, claude_skills)
-        if os.path.islink(link_path):
-            if os.readlink(link_path) != rel_target:
-                os.unlink(link_path)
-                os.symlink(rel_target, link_path)
-        elif not os.path.exists(link_path):
-            os.symlink(rel_target, link_path)
-        claude_link = link_path
+        claude_link = _ensure_rel_symlink(skill_dir, claude_skills, "agent-bus")
+
+    codex_link: str | None = None
+    codex_root = os.path.join(root, ".codex")
+    if global_install and os.path.isdir(codex_root):
+        codex_link = _ensure_rel_symlink(
+            skill_dir, os.path.join(codex_root, "skills"), "agent-bus"
+        )
 
     gitignore_updated = False
-    if update_gitignore:
+    if update_gitignore and not global_install:
         gi_path = os.path.join(root, ".gitignore")
         existing = ""
         if os.path.isfile(gi_path):
@@ -283,11 +458,124 @@ def install_skill(
             gitignore_updated = True
 
     return {
+        "root": root,
         "repo_dir": root,
+        "global": global_install,
         "skill_path": skill_path,
         "claude_link": claude_link,
+        "codex_link": codex_link,
         "gitignore_updated": gitignore_updated,
     }
+
+
+def install_hooks(
+    *,
+    repo_dir: str | None = None,
+    global_install: bool = False,
+    git_pre_commit: bool = False,
+) -> dict:
+    """Install passive wake-up hooks (.claude/settings.json) and optional git pre-commit guard."""
+    if global_install:
+        root = os.path.expanduser("~")
+        git_dir = None
+    elif repo_dir:
+        root = os.path.abspath(os.path.expanduser(repo_dir))
+        git_dir, _ = _find_git_dirs(root)
+    else:
+        git_dir, common_git = _find_git_dirs()
+        root = os.path.dirname(common_git) if common_git else os.getcwd()
+
+    claude_dir = os.path.join(root, ".claude")
+    os.makedirs(claude_dir, exist_ok=True)
+    settings_path = os.path.join(claude_dir, "settings.json")
+    settings: dict = {}
+    if os.path.isfile(settings_path):
+        with open(settings_path, encoding="utf-8") as fh:
+            raw = fh.read().strip()
+            if raw:
+                loaded = json.loads(raw)
+                if isinstance(loaded, dict):
+                    settings = loaded
+
+    hooks = settings.setdefault("hooks", {})
+    hook_cmd = "agent-bus check --mark-read --if-registered"
+    claude_added = False
+    for event in ("UserPromptSubmit",):
+        entries = hooks.setdefault(event, [])
+        already = False
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            for h in entry.get("hooks", []):
+                if isinstance(h, dict) and "agent-bus check" in str(
+                    h.get("command", "")
+                ):
+                    already = True
+                    break
+        if not already:
+            entries.append(
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": hook_cmd,
+                        }
+                    ]
+                }
+            )
+            claude_added = True
+
+    if claude_added or not os.path.isfile(settings_path):
+        with open(settings_path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(settings, ensure_ascii=False, indent=2) + "\n")
+
+    git_hook_path: str | None = None
+    git_hook_added = False
+    if git_pre_commit and not global_install:
+        target_git_dir = git_dir or os.path.join(root, ".git")
+        if not os.path.isdir(target_git_dir):
+            raise ValueError(f"no .git directory found at {target_git_dir}")
+        hooks_dir = os.path.join(target_git_dir, "hooks")
+        os.makedirs(hooks_dir, exist_ok=True)
+        git_hook_path = os.path.join(hooks_dir, "pre-commit")
+        guard_line = "agent-bus check-claims --staged"
+        existing_hook = ""
+        if os.path.isfile(git_hook_path):
+            with open(git_hook_path, encoding="utf-8") as fh:
+                existing_hook = fh.read()
+        if "agent-bus check-claims" not in existing_hook:
+            if not existing_hook:
+                content = f"#!/bin/sh\nset -e\n{guard_line}\n"
+            else:
+                sep = "" if existing_hook.endswith("\n") else "\n"
+                content = f"{existing_hook}{sep}{guard_line}\n"
+            with open(git_hook_path, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            os.chmod(git_hook_path, 0o755)
+            git_hook_added = True
+
+    return {
+        "root": root,
+        "global": global_install,
+        "claude_settings": settings_path,
+        "claude_hook_added": claude_added,
+        "git_hook_path": git_hook_path,
+        "git_hook_added": git_hook_added,
+    }
+
+
+def _staged_git_files(cwd: str | None = None) -> list[str]:
+    import subprocess
+
+    proc = subprocess.run(
+        ["git", "diff", "--cached", "--name-only"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
 class AgentBus:
@@ -319,13 +607,22 @@ class AgentBus:
         if ver >= SCHEMA_VERSION:
             self._schema_ready = True
             return
-        # Ensure DELETE journal mode outside a transaction before creating tables.
         mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
         if str(mode).lower() != "delete":
             conn.execute("PRAGMA journal_mode = DELETE")
         conn.execute("BEGIN IMMEDIATE")
         try:
-            if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+            cur_ver = conn.execute("PRAGMA user_version").fetchone()[0]
+            if cur_ver < SCHEMA_VERSION:
+                # Migrate existing v0.1.0 messages table before creating topic index.
+                msg_cols = {
+                    r["name"]
+                    for r in conn.execute("PRAGMA table_info(messages)").fetchall()
+                }
+                if msg_cols and "topic" not in msg_cols:
+                    conn.execute(
+                        "ALTER TABLE messages ADD COLUMN topic TEXT NOT NULL DEFAULT ''"
+                    )
                 for stmt in SCHEMA_STATEMENTS:
                     conn.execute(stmt)
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -418,9 +715,29 @@ class AgentBus:
         out: list[dict] = []
         for row in rows:
             d = dict(row)
-            d["to_name"] = d["to_name"] or "all"
+            topic = d.get("topic") or ""
+            if topic:
+                d["to_name"] = f"#{topic}"
+            else:
+                d["to_name"] = d["to_name"] or "all"
             d["refs"] = json.loads(d.pop("refs_json") or "[]")
             out.append(d)
+        return out
+
+    @staticmethod
+    def _session_topics_map(
+        conn: sqlite3.Connection, session_ids: list[str]
+    ) -> dict[str, list[str]]:
+        if not session_ids:
+            return {}
+        placeholders = ",".join("?" for _ in session_ids)
+        rows = conn.execute(
+            f"SELECT session_id, topic FROM subscriptions WHERE session_id IN ({placeholders}) ORDER BY topic ASC",
+            session_ids,
+        ).fetchall()
+        out: dict[str, list[str]] = {sid: [] for sid in session_ids}
+        for r in rows:
+            out[r["session_id"]].append(r["topic"])
         return out
 
     def _register_in_tx(
@@ -435,8 +752,10 @@ class AgentBus:
         session_id: str | None,
         cwd: str,
         branch: str,
+        topics: list[str] | None,
         now: str,
     ) -> sqlite3.Row:
+        clean_topics = [_validate_topic(t) for t in (topics or []) if t.strip()]
         existing = conn.execute(
             "SELECT * FROM sessions WHERE name = ?", (name,)
         ).fetchone()
@@ -491,6 +810,11 @@ class AgentBus:
                     now,
                 ),
             )
+        for topic in clean_topics:
+            conn.execute(
+                "INSERT OR IGNORE INTO subscriptions (session_id, topic, created_at) VALUES (?, ?, ?)",
+                (sid, topic, now),
+            )
         return conn.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
 
     def register(
@@ -504,6 +828,7 @@ class AgentBus:
         session_id: str | None = None,
         cwd: str | None = None,
         branch: str | None = None,
+        topics: list[str] | None = None,
     ) -> dict:
         clean_name = _validate_name(name)
         clean_provider = provider.strip().lower()
@@ -524,9 +849,12 @@ class AgentBus:
                 session_id=session_id,
                 cwd=resolved_cwd,
                 branch=resolved_branch,
+                topics=topics,
                 now=now,
             )
-            return dict(row)
+            d = dict(row)
+            d["topics"] = self._session_topics_map(conn, [d["id"]]).get(d["id"], [])
+            return d
 
         return self._run_write(_op)
 
@@ -541,6 +869,7 @@ class AgentBus:
         session_id: str | None = None,
         cwd: str | None = None,
         branch: str | None = None,
+        topics: list[str] | None = None,
         mark_read: bool = True,
         stale_minutes: int = 120,
         limit: int = 20,
@@ -567,6 +896,7 @@ class AgentBus:
                 session_id=session_id,
                 cwd=resolved_cwd,
                 branch=resolved_branch,
+                topics=topics,
                 now=now,
             )
             snap, max_id = self._read_sync_snapshot(
@@ -579,6 +909,59 @@ class AgentBus:
                 )
                 snap["session"]["last_seen_msg_id"] = max_id
             return snap
+
+        return self._run_write(_op)
+
+    def subscribe(self, *, session_ref: str, topics: list[str]) -> list[str]:
+        clean = list(dict.fromkeys(_validate_topic(t) for t in topics if t.strip()))
+        if not clean:
+            raise ValueError("at least one topic is required")
+        now = _iso()
+
+        def _op(conn: sqlite3.Connection) -> list[str]:
+            me = self._resolve_session(conn, session_ref)
+            for topic in clean:
+                conn.execute(
+                    "INSERT OR IGNORE INTO subscriptions (session_id, topic, created_at) VALUES (?, ?, ?)",
+                    (me["id"], topic, now),
+                )
+            conn.execute(
+                "UPDATE sessions SET heartbeat_at = ? WHERE id = ?", (now, me["id"])
+            )
+            return self._session_topics_map(conn, [me["id"]]).get(me["id"], [])
+
+        return self._run_write(_op)
+
+    def unsubscribe(
+        self,
+        *,
+        session_ref: str,
+        topics: list[str] | None = None,
+        unsubscribe_all: bool = False,
+    ) -> list[str]:
+        clean = list(
+            dict.fromkeys(_validate_topic(t) for t in (topics or []) if t.strip())
+        )
+        now = _iso()
+
+        def _op(conn: sqlite3.Connection) -> list[str]:
+            me = self._resolve_session(conn, session_ref)
+            if unsubscribe_all:
+                conn.execute(
+                    "DELETE FROM subscriptions WHERE session_id = ?", (me["id"],)
+                )
+            else:
+                if not clean:
+                    raise ValueError("pass topic(s) or --all")
+                placeholders = ",".join("?" for _ in clean)
+                conn.execute(
+                    f"DELETE FROM subscriptions WHERE session_id = ? AND topic IN ({placeholders})",
+                    [me["id"], *clean],
+                )
+            conn.execute(
+                "UPDATE sessions SET heartbeat_at = ? WHERE id = ?", (now, me["id"])
+            )
+            return self._session_topics_map(conn, [me["id"]]).get(me["id"], [])
 
         return self._run_write(_op)
 
@@ -645,37 +1028,40 @@ class AgentBus:
         cutoff = _iso(_now() - timedelta(minutes=stale_minutes))
 
         def _op(conn: sqlite3.Connection) -> list[dict]:
+            unread_subquery = """
+                (SELECT COUNT(*)
+                 FROM messages m
+                 WHERE m.id > s.last_seen_msg_id
+                   AND m.from_session != s.id
+                   AND (
+                       m.to_session = s.id
+                       OR (m.to_session IS NULL AND m.topic = '')
+                       OR (m.topic != '' AND EXISTS (
+                           SELECT 1 FROM subscriptions sub
+                           WHERE sub.session_id = s.id AND sub.topic = m.topic
+                       ))
+                   )
+                ) AS unread
+            """
             if include_all:
                 rows = conn.execute(
-                    """
-                    SELECT s.*,
-                           (SELECT COUNT(*)
-                            FROM messages m
-                            WHERE m.id > s.last_seen_msg_id
-                              AND m.from_session != s.id
-                              AND (m.to_session = s.id OR m.to_session IS NULL)
-                           ) AS unread
-                    FROM sessions s
-                    ORDER BY s.heartbeat_at DESC
-                    """
+                    f"SELECT s.*, {unread_subquery} FROM sessions s ORDER BY s.heartbeat_at DESC"
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    """
-                    SELECT s.*,
-                           (SELECT COUNT(*)
-                            FROM messages m
-                            WHERE m.id > s.last_seen_msg_id
-                              AND m.from_session != s.id
-                              AND (m.to_session = s.id OR m.to_session IS NULL)
-                           ) AS unread
+                    f"""
+                    SELECT s.*, {unread_subquery}
                     FROM sessions s
                     WHERE s.status != 'done' AND s.heartbeat_at >= ?
                     ORDER BY s.heartbeat_at DESC
                     """,
                     (cutoff,),
                 ).fetchall()
-            return [dict(r) for r in rows]
+            out = [dict(r) for r in rows]
+            tmap = self._session_topics_map(conn, [d["id"] for d in out])
+            for d in out:
+                d["topics"] = tmap.get(d["id"], [])
+            return out
 
         return self._run_read(_op)
 
@@ -695,26 +1081,44 @@ class AgentBus:
             raise ValueError(f"invalid kind {kind!r}; choose from {VALID_KINDS}")
         if not body.strip():
             raise ValueError("message body cannot be empty")
-        now = _iso()
+        now_dt = _now()
+        now = _iso(now_dt)
         refs_json = _dump_json(refs or [])
 
         def _op(conn: sqlite3.Connection) -> dict:
             sender = self._resolve_session(conn, from_ref)
             to_clean = to_ref.strip()
-            target_id: str | None
+            target_id: str | None = None
             target_name: str
-            if to_clean.lower() in ("all", "*"):
-                target_id = None
+            topic_val = ""
+            target_warning: str | None = None
+
+            parsed_topic = _parse_topic_target(to_clean)
+            if parsed_topic is not None:
+                topic_val = parsed_topic
+                target_name = f"#{parsed_topic}"
+            elif to_clean.lower() in ("all", "*"):
                 target_name = "all"
             else:
                 target = self._resolve_session(conn, to_clean)
                 target_id = target["id"]
                 target_name = target["name"]
+                if target["status"] == "done":
+                    target_warning = f"peer {target_name!r} has left (status=done)"
+                else:
+                    try:
+                        age_s = (
+                            now_dt - _parse_iso(target["heartbeat_at"])
+                        ).total_seconds()
+                        if age_s > STALE_WARN_SECONDS:
+                            target_warning = f"peer {target_name!r} looks stale (last seen {_age_str(target['heartbeat_at'])} ago)"
+                    except ValueError:
+                        pass
 
             resolved_thread = thread_id.strip() if thread_id else ""
             if reply_to is not None:
                 parent = conn.execute(
-                    "SELECT id, thread_id, from_session, to_session FROM messages WHERE id = ?",
+                    "SELECT id, thread_id, topic, from_session, to_session FROM messages WHERE id = ?",
                     (reply_to,),
                 ).fetchone()
                 if parent is None:
@@ -734,12 +1138,13 @@ class AgentBus:
             cur = conn.execute(
                 """
                 INSERT INTO messages (
-                    thread_id, reply_to, from_session, to_session,
+                    thread_id, topic, reply_to, from_session, to_session,
                     kind, subject, body, refs_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     resolved_thread,
+                    topic_val,
                     reply_to,
                     sender["id"],
                     target_id,
@@ -757,6 +1162,8 @@ class AgentBus:
             )
             msg = self._hydrate_message(conn, msg_id)
             msg["to_name"] = target_name
+            if target_warning:
+                msg["target_warning"] = target_warning
             return msg
 
         return self._run_write(_op)
@@ -785,6 +1192,7 @@ class AgentBus:
         since_id: int | None = None,
         from_ref: str | None = None,
         thread_id: str | None = None,
+        topic: str | None = None,
         reply_to: int | None = None,
         limit: int = 20,
         mark_read: bool = False,
@@ -796,8 +1204,8 @@ class AgentBus:
             conn: sqlite3.Connection,
         ) -> tuple[sqlite3.Row, list[dict], int]:
             me = self._resolve_session(conn, session_ref)
-            clauses = ["(m.to_session = ? OR m.to_session IS NULL)"]
-            params: list[object] = [me["id"]]
+            clauses = [VISIBILITY_SQL]
+            params: list[object] = [me["id"], me["id"]]
 
             if not include_self:
                 clauses.append("m.from_session != ?")
@@ -821,6 +1229,10 @@ class AgentBus:
                 clauses.append("m.thread_id = ?")
                 params.append(thread_id.strip())
 
+            if topic:
+                clauses.append("m.topic = ?")
+                params.append(_validate_topic(topic))
+
             if reply_to is not None:
                 clauses.append("m.reply_to = ?")
                 params.append(reply_to)
@@ -843,21 +1255,31 @@ class AgentBus:
             return me, msgs, max_id
 
         me, msgs, max_id = self._run_read(_query)
-        filtered = from_ref is not None or thread_id is not None or reply_to is not None
+        filtered = (
+            from_ref is not None
+            or thread_id is not None
+            or topic is not None
+            or reply_to is not None
+        )
         if mark_read and max_id > me["last_seen_msg_id"]:
             returned_ids = {m["id"] for m in msgs}
 
             def _advance(conn: sqlite3.Connection) -> None:
                 if filtered:
-                    # Never jump the single unread cursor past an interleaved message from another peer.
                     between = conn.execute(
-                        """
-                        SELECT id FROM messages
-                        WHERE id > ? AND id < ?
-                          AND from_session != ?
-                          AND (to_session = ? OR to_session IS NULL)
+                        f"""
+                        SELECT m.id FROM messages m
+                        WHERE m.id > ? AND m.id < ?
+                          AND m.from_session != ?
+                          AND {VISIBILITY_SQL}
                         """,
-                        (me["last_seen_msg_id"], max_id, me["id"], me["id"]),
+                        (
+                            me["last_seen_msg_id"],
+                            max_id,
+                            me["id"],
+                            me["id"],
+                            me["id"],
+                        ),
                     ).fetchall()
                     if any(r["id"] not in returned_ids for r in between):
                         return
@@ -869,6 +1291,34 @@ class AgentBus:
             self._run_write(_advance)
         return msgs
 
+    def check(
+        self,
+        *,
+        session_ref: str | None,
+        mark_read: bool = False,
+        if_registered: bool = False,
+        limit: int = 20,
+    ) -> list[dict]:
+        """Zero-overhead unread check for shell/IDE hooks."""
+        if not os.path.isfile(self.db_path):
+            return []
+        ref = (session_ref or "").strip()
+        if not ref:
+            if if_registered:
+                return []
+            raise ValueError("pass --as <session> or set AGENT_BUS_AS")
+        try:
+            return self.inbox(
+                session_ref=ref,
+                unread_only=True,
+                limit=limit,
+                mark_read=mark_read,
+            )
+        except KeyError:
+            if if_registered:
+                return []
+            raise
+
     def wait_for_messages(
         self,
         *,
@@ -878,6 +1328,7 @@ class AgentBus:
         since_id: int | None = None,
         from_ref: str | None = None,
         thread_id: str | None = None,
+        topic: str | None = None,
         reply_to: int | None = None,
         mark_read: bool = True,
     ) -> list[dict]:
@@ -888,7 +1339,6 @@ class AgentBus:
         while True:
             now_mono = time.monotonic()
             sig = self._db_signature()
-            # Skip opening SQLite when bus.db has not changed on disk, with a 2s safety fallback.
             if (
                 last_query == 0.0
                 or sig is None
@@ -901,6 +1351,7 @@ class AgentBus:
                     since_id=since_id,
                     from_ref=from_ref,
                     thread_id=thread_id,
+                    topic=topic,
                     reply_to=reply_to,
                     mark_read=mark_read,
                 )
@@ -958,38 +1409,158 @@ class AgentBus:
 
         return self._run_read(_op)
 
-    def recent_log(self, *, limit: int = 15, kind: str | None = None) -> list[dict]:
+    def get_topic(self, topic: str, *, limit: int = 50) -> list[dict]:
+        clean = _validate_topic(topic)
+
         def _op(conn: sqlite3.Connection) -> list[dict]:
-            if kind:
-                rows = conn.execute(
-                    """
-                    SELECT m.*,
-                           sf.name AS from_name, sf.provider AS from_provider,
-                           st.name AS to_name, st.provider AS to_provider
-                    FROM messages m
-                    JOIN sessions sf ON sf.id = m.from_session
-                    LEFT JOIN sessions st ON st.id = m.to_session
-                    WHERE m.kind = ?
-                    ORDER BY m.id DESC
-                    LIMIT ?
-                    """,
-                    (kind, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT m.*,
-                           sf.name AS from_name, sf.provider AS from_provider,
-                           st.name AS to_name, st.provider AS to_provider
-                    FROM messages m
-                    JOIN sessions sf ON sf.id = m.from_session
-                    LEFT JOIN sessions st ON st.id = m.to_session
-                    ORDER BY m.id DESC
-                    LIMIT ?
-                    """,
-                    (limit,),
-                ).fetchall()
+            rows = conn.execute(
+                """
+                SELECT m.*,
+                       sf.name AS from_name, sf.provider AS from_provider,
+                       st.name AS to_name, st.provider AS to_provider
+                FROM messages m
+                JOIN sessions sf ON sf.id = m.from_session
+                LEFT JOIN sessions st ON st.id = m.to_session
+                WHERE m.topic = ?
+                ORDER BY m.id DESC
+                LIMIT ?
+                """,
+                (clean, limit),
+            ).fetchall()
             return self._hydrate_rows(list(reversed(rows)))
+
+        return self._run_read(_op)
+
+    def recent_log(
+        self,
+        *,
+        limit: int = 15,
+        kind: str | None = None,
+        since_id: int = 0,
+        topic: str | None = None,
+    ) -> list[dict]:
+        def _op(conn: sqlite3.Connection) -> list[dict]:
+            clauses: list[str] = []
+            params: list[object] = []
+            if since_id > 0:
+                clauses.append("m.id > ?")
+                params.append(since_id)
+            if kind:
+                clauses.append("m.kind = ?")
+                params.append(kind)
+            if topic:
+                clauses.append("m.topic = ?")
+                params.append(_validate_topic(topic))
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            rows = conn.execute(
+                f"""
+                SELECT m.*,
+                       sf.name AS from_name, sf.provider AS from_provider,
+                       st.name AS to_name, st.provider AS to_provider
+                FROM messages m
+                JOIN sessions sf ON sf.id = m.from_session
+                LEFT JOIN sessions st ON st.id = m.to_session
+                {where}
+                ORDER BY m.id DESC
+                LIMIT ?
+                """,
+                [*params, limit],
+            ).fetchall()
+            return self._hydrate_rows(list(reversed(rows)))
+
+        return self._run_read(_op)
+
+    def search(
+        self,
+        query: str,
+        *,
+        scope: str = "all",
+        limit: int = 15,
+    ) -> dict:
+        """Tokenized, punctuation-safe ranked search across messages and notes."""
+        terms = [t.lower() for t in query.strip().split() if t.strip()]
+        if not terms:
+            raise ValueError("search query cannot be empty")
+        if scope not in ("all", "messages", "notes"):
+            raise ValueError(f"invalid scope {scope!r}; choose all, messages, or notes")
+
+        def _escape_like(term: str) -> str:
+            return (
+                "%"
+                + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                + "%"
+            )
+
+        patterns = [_escape_like(t) for t in terms]
+
+        def _op(conn: sqlite3.Connection) -> dict:
+            matched_msgs: list[dict] = []
+            matched_notes: list[dict] = []
+
+            if scope in ("all", "messages"):
+                # Match messages containing at least one term, then rank by term hits + subject/ref boost + recency.
+                or_clauses = " OR ".join(
+                    "(LOWER(m.subject) LIKE ? ESCAPE '\\' OR LOWER(m.body) LIKE ? ESCAPE '\\' "
+                    "OR LOWER(m.refs_json) LIKE ? ESCAPE '\\' OR LOWER(m.topic) LIKE ? ESCAPE '\\')"
+                    for _ in patterns
+                )
+                msg_params: list[object] = []
+                for pat in patterns:
+                    msg_params.extend([pat, pat, pat, pat])
+                rows = conn.execute(
+                    f"""
+                    SELECT m.*,
+                           sf.name AS from_name, sf.provider AS from_provider,
+                           st.name AS to_name, st.provider AS to_provider
+                    FROM messages m
+                    JOIN sessions sf ON sf.id = m.from_session
+                    LEFT JOIN sessions st ON st.id = m.to_session
+                    WHERE {or_clauses}
+                    ORDER BY m.id DESC
+                    LIMIT 200
+                    """,
+                    msg_params,
+                ).fetchall()
+                hydrated = self._hydrate_rows(rows)
+                scored_msgs: list[tuple[int, int, dict]] = []
+                for d in hydrated:
+                    subj_l = d["subject"].lower()
+                    body_l = d["body"].lower()
+                    refs_l = " ".join(d["refs"]).lower()
+                    topic_l = (d.get("topic") or "").lower()
+                    hay = f"{subj_l} {body_l} {refs_l} {topic_l}"
+                    hits = sum(1 for t in terms if t in hay)
+                    boost = sum(
+                        2 for t in terms if (t in subj_l or t in refs_l or t == topic_l)
+                    )
+                    scored_msgs.append((hits * 10 + boost, d["id"], d))
+                scored_msgs.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                matched_msgs = [item[2] for item in scored_msgs[:limit]]
+
+            if scope in ("all", "notes"):
+                or_clauses = " OR ".join(
+                    "(LOWER(key) LIKE ? ESCAPE '\\' OR LOWER(value) LIKE ? ESCAPE '\\')"
+                    for _ in patterns
+                )
+                note_params: list[object] = []
+                for pat in patterns:
+                    note_params.extend([pat, pat])
+                nrows = conn.execute(
+                    f"SELECT * FROM notes WHERE {or_clauses} ORDER BY updated_at DESC LIMIT 100",
+                    note_params,
+                ).fetchall()
+                scored_notes: list[tuple[int, str, dict]] = []
+                for r in nrows:
+                    d = dict(r)
+                    kl = d["key"].lower()
+                    vl = d["value"].lower()
+                    hits = sum(1 for t in terms if (t in kl or t in vl))
+                    boost = sum(3 for t in terms if t in kl)
+                    scored_notes.append((hits * 10 + boost, d["updated_at"], d))
+                scored_notes.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                matched_notes = [item[2] for item in scored_notes[:limit]]
+
+            return {"messages": matched_msgs, "notes": matched_notes}
 
         return self._run_read(_op)
 
@@ -1124,27 +1695,34 @@ class AgentBus:
         def _op(conn: sqlite3.Connection) -> list[dict]:
             me = self._resolve_session(conn, session_ref)
             conn.execute("DELETE FROM claims WHERE expires_at <= ?", (now,))
+            other_claims = conn.execute(
+                """
+                SELECT c.*, s.name AS holder_name, s.provider AS holder_provider
+                FROM claims c
+                JOIN sessions s ON s.id = c.session_id
+                WHERE c.session_id != ?
+                """,
+                (me["id"],),
+            ).fetchall()
             results: list[dict] = []
             for clean_res in clean_list:
-                existing = conn.execute(
-                    """
-                    SELECT c.*, s.name AS holder_name, s.provider AS holder_provider
-                    FROM claims c
-                    JOIN sessions s ON s.id = c.session_id
-                    WHERE c.resource = ?
-                    """,
-                    (clean_res,),
-                ).fetchone()
-                if (
-                    existing is not None
-                    and existing["session_id"] != me["id"]
-                    and not force
-                ):
+                conflicts = [
+                    c
+                    for c in other_claims
+                    if resources_overlap(clean_res, c["resource"])
+                ]
+                if conflicts and not force:
+                    c0 = conflicts[0]
                     raise RuntimeError(
-                        f"resource {clean_res!r} is claimed by {existing['holder_name']} "
-                        f"({existing['holder_provider']}) until {existing['expires_at']}"
-                        + (f": {existing['note']}" if existing["note"] else "")
+                        f"resource {clean_res!r} conflicts with {c0['resource']!r} claimed by "
+                        f"{c0['holder_name']} ({c0['holder_provider']}) until {c0['expires_at']}"
+                        + (f": {c0['note']}" if c0["note"] else "")
                     )
+                if conflicts and force:
+                    for c in conflicts:
+                        conn.execute(
+                            "DELETE FROM claims WHERE resource = ?", (c["resource"],)
+                        )
                 conn.execute(
                     """
                     INSERT INTO claims (resource, session_id, note, claimed_at, expires_at)
@@ -1173,6 +1751,46 @@ class AgentBus:
             return results
 
         return self._run_write(_op)
+
+    def check_claims(
+        self,
+        paths: list[str],
+        *,
+        exclude_session: str | None = None,
+    ) -> list[dict]:
+        """Return active claim conflicts for ``paths`` without writing or creating bus.db."""
+        clean_paths = list(dict.fromkeys(p.strip() for p in paths if p.strip()))
+        if not clean_paths or not os.path.isfile(self.db_path):
+            return []
+        now = _iso()
+
+        def _op(conn: sqlite3.Connection) -> list[dict]:
+            exclude_id: str | None = None
+            if exclude_session and exclude_session.strip():
+                try:
+                    exclude_id = self._resolve_session(conn, exclude_session)["id"]
+                except KeyError:
+                    exclude_id = None
+            rows = conn.execute(
+                """
+                SELECT c.*, s.name AS holder_name, s.provider AS holder_provider
+                FROM claims c
+                JOIN sessions s ON s.id = c.session_id
+                WHERE c.expires_at > ?
+                ORDER BY c.resource ASC
+                """,
+                (now,),
+            ).fetchall()
+            conflicts: list[dict] = []
+            for p in clean_paths:
+                for c in rows:
+                    if exclude_id and c["session_id"] == exclude_id:
+                        continue
+                    if resources_overlap(p, c["resource"]):
+                        conflicts.append({"target": p, "claim": dict(c)})
+            return conflicts
+
+        return self._run_read(_op)
 
     def release(
         self,
@@ -1244,22 +1862,26 @@ class AgentBus:
             (me["id"], cutoff),
         ).fetchall()
         peers = [dict(r) for r in peer_rows]
+        all_ids = [me["id"], *(p["id"] for p in peers)]
+        tmap = self._session_topics_map(conn, all_ids)
+        for p in peers:
+            p["topics"] = tmap.get(p["id"], [])
 
         msg_rows = conn.execute(
-            """
+            f"""
             SELECT m.*,
                    sf.name AS from_name, sf.provider AS from_provider,
                    st.name AS to_name, st.provider AS to_provider
             FROM messages m
             JOIN sessions sf ON sf.id = m.from_session
             LEFT JOIN sessions st ON st.id = m.to_session
-            WHERE (m.to_session = ? OR m.to_session IS NULL)
+            WHERE {VISIBILITY_SQL}
               AND m.from_session != ?
               AND m.id > ?
             ORDER BY m.id ASC
             LIMIT ?
             """,
-            (me["id"], me["id"], me["last_seen_msg_id"], limit + 1),
+            (me["id"], me["id"], me["id"], me["last_seen_msg_id"], limit + 1),
         ).fetchall()
         has_more = len(msg_rows) > limit
         unread = self._hydrate_rows(msg_rows[:limit])
@@ -1290,8 +1912,10 @@ class AgentBus:
             }
             for r in note_rows
         ]
+        me_dict = dict(me)
+        me_dict["topics"] = tmap.get(me["id"], [])
         snap = {
-            "session": dict(me),
+            "session": me_dict,
             "peers": peers,
             "unread": unread,
             "has_more_unread": has_more,
@@ -1343,6 +1967,81 @@ class AgentBus:
 
         return snap
 
+    def export_markdown(
+        self,
+        *,
+        thread_id: str | None = None,
+        topic: str | None = None,
+        limit: int = 100,
+    ) -> str:
+        """Export sessions, scratchpad notes, claims, and messages as Markdown."""
+        sessions = self.list_sessions(include_all=False)
+        claims = self.list_claims()
+        notes = self.note_list()
+        if thread_id:
+            msgs = self.get_thread(thread_id)
+            heading = f"Thread `{thread_id}`"
+        elif topic:
+            clean_t = _validate_topic(topic)
+            msgs = self.get_topic(clean_t, limit=limit)
+            heading = f"Topic `#{clean_t}`"
+        else:
+            msgs = self.recent_log(limit=limit)
+            heading = f"Messages (latest {len(msgs)})"
+
+        lines: list[str] = ["# Agent Bus Export", ""]
+        if sessions:
+            lines.append("## Active Sessions")
+            for s in sessions:
+                role = f" — {s['role']}" if s.get("role") else ""
+                topics = (
+                    f" ({', '.join('#' + t for t in s['topics'])})"
+                    if s.get("topics")
+                    else ""
+                )
+                summ = f": {s['summary']}" if s.get("summary") else ""
+                lines.append(
+                    f"- **{s['name']}** (`{s['id']}`, {s['provider']}, {s['status']}){topics}{role}{summ}"
+                )
+            lines.append("")
+
+        if claims:
+            lines.append("## Active Claims")
+            for c in claims:
+                note = f" — {c['note']}" if c.get("note") else ""
+                lines.append(
+                    f"- `{c['resource']}` held by **{c['holder_name']}** until `{c['expires_at']}`{note}"
+                )
+            lines.append("")
+
+        if notes and not thread_id:
+            lines.append("## Scratchpad Notes")
+            for n in notes:
+                lines.append(f"### `{n['key']}` (v{n['version']} by {n['updated_by']})")
+                lines.append(n["value"])
+                lines.append("")
+
+        lines.append(f"## {heading}")
+        if not msgs:
+            lines.append("_No messages._")
+        else:
+            for m in msgs:
+                subj = f" — **{m['subject']}**" if m.get("subject") else ""
+                re_tag = f" (reply to #{m['reply_to']})" if m.get("reply_to") else ""
+                ack = " ✓" if m.get("acked_at") else ""
+                lines.append(
+                    f"- **#{m['id']}** `[{m['kind']}]` **{m['from_name']}** → **{m['to_name']}** "
+                    f"`{m['thread_id']}`{re_tag}{ack}{subj}"
+                )
+                for bline in m["body"].splitlines():
+                    lines.append(f"  > {bline}")
+                if m.get("refs"):
+                    lines.append(
+                        f"  - refs: {', '.join('`' + r + '`' for r in m['refs'])}"
+                    )
+        lines.append("")
+        return "\n".join(lines)
+
     def prune(self, *, days: int = 7) -> dict[str, int]:
         now = _iso()
         cutoff = _iso(_now() - timedelta(days=max(0, days)))
@@ -1361,6 +2060,20 @@ class AgentBus:
             old_msgs = conn.execute(
                 "DELETE FROM messages WHERE created_at < ?", (cutoff,)
             ).rowcount
+            conn.execute(
+                """
+                DELETE FROM subscriptions
+                WHERE session_id IN (
+                    SELECT id FROM sessions
+                    WHERE status = 'done'
+                      AND heartbeat_at < ?
+                      AND id NOT IN (SELECT from_session FROM messages)
+                      AND id NOT IN (SELECT to_session FROM messages WHERE to_session IS NOT NULL)
+                      AND id NOT IN (SELECT session_id FROM claims)
+                )
+                """,
+                (cutoff,),
+            )
             old_sessions = conn.execute(
                 """
                 DELETE FROM sessions
@@ -1379,6 +2092,389 @@ class AgentBus:
             }
 
         return self._run_write(_op)
+
+
+# ---------------------------------------------------------------------------
+# Zero-dependency MCP (Model Context Protocol) stdio server
+# ---------------------------------------------------------------------------
+
+MCP_TOOLS: list[dict] = [
+    {
+        "name": "bus_register",
+        "description": "Register or refresh this agent session on the shared SQLite bus and return active peers, unread messages (marked read), claims, and note keys in one call.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Unique lowercase handle, e.g. claude-backend or codex-ui",
+                },
+                "provider": {
+                    "type": "string",
+                    "description": "Client app name, e.g. claude-code, codex, antigravity, cursor",
+                },
+                "role": {"type": "string"},
+                "summary": {"type": "string"},
+                "topics": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional topic names to subscribe to",
+                },
+            },
+            "required": ["name", "provider"],
+        },
+    },
+    {
+        "name": "bus_sync",
+        "description": "Fetch active peers, unread messages, active resource claims, and scratchpad note previews in one call.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "as_session": {
+                    "type": "string",
+                    "description": "Session name or id (optional if AGENT_BUS_AS is set)",
+                },
+                "mark_read": {"type": "boolean", "default": True},
+                "limit": {"type": "integer", "default": 20},
+            },
+        },
+    },
+    {
+        "name": "bus_send",
+        "description": "Send a message to a peer name/id, '#topic', or 'all'. Replying via reply_to auto-acks the parent. Set wait_seconds to block for a reply in the same call.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "as_session": {"type": "string"},
+                "to": {
+                    "type": "string",
+                    "description": "Peer name/id, '#topic', or 'all'",
+                },
+                "body": {"type": "string"},
+                "kind": {
+                    "type": "string",
+                    "enum": list(VALID_KINDS),
+                    "default": "note",
+                },
+                "subject": {"type": "string"},
+                "reply_to": {"type": "integer"},
+                "thread_id": {"type": "string"},
+                "refs": {"type": "array", "items": {"type": "string"}},
+                "wait_seconds": {"type": "number"},
+            },
+            "required": ["to", "body"],
+        },
+    },
+    {
+        "name": "bus_note",
+        "description": "Read or write shared scratchpad notes (optimistic versioned key-value store).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["set", "get", "ls", "rm"],
+                },
+                "as_session": {"type": "string"},
+                "key": {"type": "string"},
+                "keys": {"type": "array", "items": {"type": "string"}},
+                "value": {"type": "string"},
+                "expect_version": {"type": "integer"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "bus_claim",
+        "description": "Manage path/glob-aware file and resource leases (claim, release, list, check).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["claim", "release", "list", "check"],
+                },
+                "as_session": {"type": "string"},
+                "resources": {"type": "array", "items": {"type": "string"}},
+                "release_all": {"type": "boolean"},
+                "ttl_seconds": {"type": "integer", "default": DEFAULT_CLAIM_TTL},
+                "note": {"type": "string"},
+                "force": {"type": "boolean"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "bus_search",
+        "description": "Search messages and scratchpad notes, or read a full thread or topic history.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "scope": {
+                    "type": "string",
+                    "enum": ["all", "messages", "notes"],
+                    "default": "all",
+                },
+                "thread_id": {"type": "string"},
+                "topic": {"type": "string"},
+                "limit": {"type": "integer", "default": 15},
+            },
+        },
+    },
+]
+
+
+def _dispatch_mcp_tool(bus: AgentBus, name: str, arguments: dict) -> str:
+    if name == "bus_register":
+        snap = bus.register_and_sync(
+            name=str(arguments["name"]),
+            provider=str(arguments["provider"]),
+            role=str(arguments.get("role") or ""),
+            summary=str(arguments.get("summary") or ""),
+            topics=list(arguments.get("topics") or []),
+            mark_read=True,
+        )
+        return _dump_json(snap)
+
+    if name == "bus_sync":
+        me = _require_me(arguments.get("as_session"))
+        snap = bus.sync(
+            session_ref=me,
+            mark_read=bool(arguments.get("mark_read", True)),
+            limit=int(arguments.get("limit") or 20),
+        )
+        return _dump_json(snap)
+
+    if name == "bus_send":
+        me = _require_me(arguments.get("as_session"))
+        msg = bus.send(
+            from_ref=me,
+            to_ref=str(arguments["to"]),
+            body=str(arguments["body"]),
+            kind=str(arguments.get("kind") or "note"),
+            subject=str(arguments.get("subject") or ""),
+            reply_to=(
+                int(arguments["reply_to"])
+                if arguments.get("reply_to") is not None
+                else None
+            ),
+            thread_id=arguments.get("thread_id"),
+            refs=list(arguments.get("refs") or []),
+        )
+        wait_s = arguments.get("wait_seconds")
+        if wait_s is not None and float(wait_s) > 0:
+            replies = bus.wait_for_messages(
+                session_ref=me,
+                reply_to=msg["id"],
+                timeout=float(wait_s),
+                mark_read=True,
+            )
+            return _dump_json({"sent": msg, "replies": replies})
+        return _dump_json(msg)
+
+    if name == "bus_note":
+        act = str(arguments["action"])
+        if act == "ls":
+            return _dump_json(bus.note_list())
+        if act == "get":
+            keys = list(arguments.get("keys") or [])
+            if arguments.get("key"):
+                keys.insert(0, str(arguments["key"]))
+            if len(keys) == 1:
+                note = bus.note_get(keys[0])
+                if note is None:
+                    raise KeyError(f"note {keys[0]!r} not found")
+                return _dump_json(note)
+            return _dump_json(bus.note_get_many(keys))
+        me = _require_me(arguments.get("as_session"))
+        key = str(arguments.get("key") or "")
+        if act == "set":
+            return _dump_json(
+                bus.note_set(
+                    session_ref=me,
+                    key=key,
+                    value=str(arguments.get("value") or ""),
+                    expect_version=(
+                        int(arguments["expect_version"])
+                        if arguments.get("expect_version") is not None
+                        else None
+                    ),
+                )
+            )
+        if act == "rm":
+            return _dump_json({"removed": bus.note_delete(session_ref=me, key=key)})
+        raise ValueError(f"unknown bus_note action {act!r}")
+
+    if name == "bus_claim":
+        act = str(arguments["action"])
+        resources = list(arguments.get("resources") or [])
+        if act == "list":
+            return _dump_json(bus.list_claims())
+        if act == "check":
+            return _dump_json(
+                bus.check_claims(resources, exclude_session=arguments.get("as_session"))
+            )
+        me = _require_me(arguments.get("as_session"))
+        if act == "claim":
+            return _dump_json(
+                bus.claim_many(
+                    session_ref=me,
+                    resources=resources,
+                    ttl_seconds=int(arguments.get("ttl_seconds") or DEFAULT_CLAIM_TTL),
+                    note=str(arguments.get("note") or ""),
+                    force=bool(arguments.get("force", False)),
+                )
+            )
+        if act == "release":
+            count = bus.release(
+                session_ref=me,
+                resources=resources,
+                release_all=bool(arguments.get("release_all", False)),
+            )
+            return _dump_json({"released": count})
+        raise ValueError(f"unknown bus_claim action {act!r}")
+
+    if name == "bus_search":
+        if arguments.get("thread_id"):
+            return _dump_json(bus.get_thread(str(arguments["thread_id"])))
+        if arguments.get("topic"):
+            return _dump_json(
+                bus.get_topic(
+                    str(arguments["topic"]),
+                    limit=int(arguments.get("limit") or 50),
+                )
+            )
+        return _dump_json(
+            bus.search(
+                str(arguments.get("query") or ""),
+                scope=str(arguments.get("scope") or "all"),
+                limit=int(arguments.get("limit") or 15),
+            )
+        )
+
+    raise KeyError(f"unknown tool {name!r}")
+
+
+def handle_mcp_request(bus: AgentBus, req: dict) -> dict | None:
+    """Process one JSON-RPC 2.0 MCP message; return None for notifications."""
+    method = req.get("method", "")
+    req_id = req.get("id")
+    params = req.get("params") or {}
+
+    if "id" not in req:
+        return None
+
+    if method == "initialize":
+        client_ver = str(params.get("protocolVersion") or "2024-11-05")
+        proto = (
+            client_ver
+            if client_ver in ("2024-11-05", "2025-03-26", "2025-06-18")
+            else "2024-11-05"
+        )
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": proto,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "sqlite-agent-bus", "version": __version__},
+            },
+        }
+
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
+
+    if method == "resources/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": []}}
+
+    if method == "prompts/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": []}}
+
+    if method == "tools/call":
+        tool_name = str(params.get("name") or "")
+        arguments = params.get("arguments") or {}
+        try:
+            text = _dispatch_mcp_tool(bus, tool_name, arguments)
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": text}],
+                    "isError": False,
+                },
+            }
+        except (ValueError, KeyError, PermissionError, RuntimeError, OSError) as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": f"error: {exc}"}],
+                    "isError": True,
+                },
+            }
+
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+def serve_mcp(
+    bus: AgentBus,
+    *,
+    in_stream=None,
+    out_stream=None,
+) -> int:
+    """Run the MCP JSON-RPC 2.0 stdio server (auto-detects JSONL and Content-Length framing)."""
+    inp = in_stream if in_stream is not None else sys.stdin.buffer
+    out = out_stream if out_stream is not None else sys.stdout.buffer
+
+    while True:
+        line = inp.readline()
+        if not line:
+            return 0
+        stripped = line.strip()
+        if not stripped:
+            continue
+
+        use_headers = False
+        if stripped.lower().startswith(b"content-length:"):
+            use_headers = True
+            length = int(stripped.split(b":", 1)[1].strip())
+            while True:
+                hline = inp.readline()
+                if not hline or not hline.strip():
+                    break
+            payload_bytes = inp.read(length)
+            if not payload_bytes:
+                return 0
+        else:
+            payload_bytes = stripped
+
+        try:
+            req = json.loads(payload_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            resp: dict | None = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": f"Parse error: {exc}"},
+            }
+        else:
+            resp = handle_mcp_request(bus, req)
+
+        if resp is not None:
+            encoded = _dump_json(resp).encode("utf-8")
+            if use_headers:
+                out.write(f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii"))
+                out.write(encoded)
+            else:
+                out.write(encoded + b"\n")
+            out.flush()
 
 
 def _require_me(me: str | None) -> str:
@@ -1413,6 +2509,8 @@ def _print_messages(
     for m in msgs:
         if m["to_name"] == "all":
             dest = "->all"
+        elif m["to_name"].startswith("#"):
+            dest = f"->{m['to_name']}"
         elif viewer_name is None or m["to_name"] != viewer_name:
             dest = f"->{m['to_name']}"
         else:
@@ -1438,7 +2536,10 @@ def _print_sync(snap: dict, *, as_json: bool, show_ok: bool = False) -> None:
         return
     me = snap["session"]
     if show_ok:
-        print(f"ok {me['name']} ({me['id']})")
+        topics = (
+            f" {' '.join('#' + t for t in me['topics'])}" if me.get("topics") else ""
+        )
+        print(f"ok {me['name']} ({me['id']}){topics}")
     peers = snap["peers"]
     claims = snap["claims"]
     notes = snap["notes"]
@@ -1450,11 +2551,16 @@ def _print_sync(snap: dict, *, as_json: bool, show_ok: bool = False) -> None:
     if peers:
         print("peers:")
         for p in peers:
+            topics = (
+                f" | {' '.join('#' + t for t in p['topics'])}"
+                if p.get("topics")
+                else ""
+            )
             role = f" | {p['role']}" if p.get("role") else ""
             summary = f" — {p['summary']}" if p.get("summary") else ""
             print(
                 f"  {p['name']} ({p['id']}) {p['provider']} {p['status']} "
-                f"{_age_str(p['heartbeat_at'])}{role}{summary}"
+                f"{_age_str(p['heartbeat_at'])}{topics}{role}{summary}"
             )
     if claims:
         print("claims:")
@@ -1484,13 +2590,16 @@ def _print_sessions(sessions: list[dict], *, as_json: bool) -> None:
         print("(none)")
         return
     for s in sessions:
+        topics = (
+            f" | {' '.join('#' + t for t in s['topics'])}" if s.get("topics") else ""
+        )
         role = f" | {s['role']}" if s.get("role") else ""
         branch = f" | {s['branch']}" if s.get("branch") else ""
         unread = f" | unread:{s['unread']}" if s.get("unread") else ""
         summary = f" — {s['summary']}" if s.get("summary") else ""
         print(
             f"{s['name']} ({s['id']}) {s['provider']} {s['status']} "
-            f"{_age_str(s['heartbeat_at'])}{role}{branch}{unread}{summary}"
+            f"{_age_str(s['heartbeat_at'])}{topics}{role}{branch}{unread}{summary}"
         )
 
 
@@ -1499,6 +2608,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="agent-bus",
         description="Shared SQLite communication and coordination ledger for cross-provider agents.",
     )
+    p.add_argument("--version", action="version", version=f"agent-bus {__version__}")
     p.add_argument(
         "--bus-dir", help="Override ledger directory (default: <main-repo>/.agent-bus)"
     )
@@ -1508,7 +2618,7 @@ def build_parser() -> argparse.ArgumentParser:
     # register
     reg = sub.add_parser("register", help="Register or refresh an agent session")
     reg.add_argument(
-        "--name", required=True, help="Unique handle (e.g. claude-backend, agy-maps)"
+        "--name", required=True, help="Unique handle (e.g. claude-backend, codex-ui)"
     )
     reg.add_argument(
         "--provider", required=True, help="e.g. claude-code, antigravity, codex, cursor"
@@ -1520,12 +2630,28 @@ def build_parser() -> argparse.ArgumentParser:
         "--id", dest="session_id", default=None, help="Optional explicit session id"
     )
     reg.add_argument(
+        "--topic",
+        action="append",
+        default=[],
+        help="Subscribe to topic(s) on join (repeatable)",
+    )
+    reg.add_argument(
         "--sync",
         action="store_true",
         help="Also return active peers, unread inbox (marked read), claims, and notes",
     )
     reg.add_argument("--stale-minutes", type=int, default=120)
     reg.add_argument("--limit", type=int, default=20)
+
+    # subscribe / unsubscribe
+    sub_cmd = sub.add_parser("subscribe", help="Subscribe to named topic channel(s)")
+    sub_cmd.add_argument("--as", dest="me", default=None)
+    sub_cmd.add_argument("topics", nargs="+")
+
+    unsub_cmd = sub.add_parser("unsubscribe", help="Unsubscribe from topic channel(s)")
+    unsub_cmd.add_argument("--as", dest="me", default=None)
+    unsub_cmd.add_argument("topics", nargs="*")
+    unsub_cmd.add_argument("--all", dest="unsub_all", action="store_true")
 
     # sessions
     ls = sub.add_parser("sessions", help="List registered sessions")
@@ -1549,6 +2675,20 @@ def build_parser() -> argparse.ArgumentParser:
     sy.add_argument("--stale-minutes", type=int, default=120)
     sy.add_argument("--limit", type=int, default=20)
 
+    # check (zero-token hook check)
+    chk = sub.add_parser(
+        "check",
+        help="Silent unread check for hooks (prints nothing when empty)",
+    )
+    chk.add_argument("--as", dest="me", default=None)
+    chk.add_argument("--mark-read", action="store_true")
+    chk.add_argument(
+        "--if-registered",
+        action="store_true",
+        help="Exit 0 silently if AGENT_BUS_AS is unset or not registered",
+    )
+    chk.add_argument("--limit", type=int, default=20)
+
     # status
     st = sub.add_parser("status", help="Update session status, summary, and heartbeat")
     st.add_argument(
@@ -1571,14 +2711,18 @@ def build_parser() -> argparse.ArgumentParser:
     lv.add_argument("--summary", default=None)
 
     # send
-    snd = sub.add_parser("send", help="Send a directed or broadcast message")
+    snd = sub.add_parser(
+        "send", help="Send a directed, '#topic', or broadcast ('all') message"
+    )
     snd.add_argument(
         "--as",
         dest="me",
         default=None,
         help="Session name or id (default: $AGENT_BUS_AS)",
     )
-    snd.add_argument("--to", required=True, help="Recipient session name, id, or 'all'")
+    snd.add_argument(
+        "--to", required=True, help="Recipient session name/id, '#topic', or 'all'"
+    )
     snd.add_argument("--kind", choices=VALID_KINDS, default="note")
     snd.add_argument("--subject", default="")
     snd.add_argument("--thread", default=None)
@@ -1598,7 +2742,9 @@ def build_parser() -> argparse.ArgumentParser:
     snd.add_argument("body", nargs="*", help="Message body")
 
     # inbox
-    inb = sub.add_parser("inbox", help="Read messages addressed to this session or all")
+    inb = sub.add_parser(
+        "inbox", help="Read messages addressed to this session, its topics, or all"
+    )
     inb.add_argument(
         "--as",
         dest="me",
@@ -1609,6 +2755,7 @@ def build_parser() -> argparse.ArgumentParser:
     inb.add_argument("--since", type=int, default=None)
     inb.add_argument("--from", dest="from_ref", default=None)
     inb.add_argument("--thread", default=None)
+    inb.add_argument("--topic", default=None)
     inb.add_argument("--reply-to", type=int, default=None)
     inb.add_argument("--limit", type=int, default=20)
     inb.add_argument("--mark-read", action="store_true")
@@ -1623,6 +2770,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     wt.add_argument("--from", dest="from_ref", default=None)
     wt.add_argument("--thread", default=None)
+    wt.add_argument("--topic", default=None)
     wt.add_argument("--reply-to", type=int, default=None)
     wt.add_argument("--since", type=int, default=None)
     wt.add_argument("--timeout", type=float, default=120.0)
@@ -1639,14 +2787,38 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ac.add_argument("message_id", type=int)
 
-    # thread
+    # thread / topic / log / search
     th = sub.add_parser("thread", help="Show all messages in a thread")
     th.add_argument("thread_id")
 
-    # log
+    tp = sub.add_parser("topic", help="Show messages posted to a topic channel")
+    tp.add_argument("topic_name")
+    tp.add_argument("--limit", type=int, default=30)
+
     lg = sub.add_parser("log", help="Show recent messages across all sessions")
     lg.add_argument("--limit", type=int, default=15)
     lg.add_argument("--kind", choices=VALID_KINDS, default=None)
+    lg.add_argument("--topic", default=None)
+
+    sr = sub.add_parser("search", help="Search messages and scratchpad notes")
+    sr.add_argument("--scope", choices=("all", "messages", "notes"), default="all")
+    sr.add_argument("--limit", type=int, default=15)
+    sr.add_argument("query", nargs="+")
+
+    # watch / export
+    wc = sub.add_parser("watch", help="Live-tail bus activity in a terminal")
+    wc.add_argument("--topic", default=None)
+    wc.add_argument("--interval", type=float, default=0.5)
+    wc.add_argument("--limit", type=int, default=10)
+    wc.add_argument(
+        "--once", action="store_true", help="Print recent activity once and exit"
+    )
+
+    ex = sub.add_parser("export", help="Export sessions, notes, claims, and messages")
+    ex.add_argument("--thread", default=None)
+    ex.add_argument("--topic", default=None)
+    ex.add_argument("--limit", type=int, default=100)
+    ex.add_argument("--output", default=None, help="Write export to file path")
 
     # note (shared scratchpad)
     nt = sub.add_parser("note", help="Read or write shared scratchpad entries")
@@ -1679,9 +2851,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     nt_rm.add_argument("key")
 
-    # claim / release / claims
+    # claim / release / claims / check-claims
     cl = sub.add_parser(
-        "claim", help="Claim one or more file, test DB, or scope leases"
+        "claim", help="Claim one or more file/glob, test DB, or scope leases"
     )
     cl.add_argument(
         "--as",
@@ -1706,31 +2878,50 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("claims", help="List active resource claims")
 
+    cc = sub.add_parser(
+        "check-claims",
+        help="Check paths (or --staged git files) against active claims held by other sessions",
+    )
+    cc.add_argument("--as", dest="me", default=None)
+    cc.add_argument("--staged", action="store_true", help="Check git staged files")
+    cc.add_argument("paths", nargs="*")
+
     # prune
     pr = sub.add_parser(
         "prune", help="Prune old done sessions, expired claims, and old messages"
     )
     pr.add_argument("--days", type=int, default=7)
 
-    # install-skill
+    # mcp
+    sub.add_parser(
+        "mcp", help="Run zero-dependency MCP (Model Context Protocol) stdio server"
+    )
+
+    # install-skill / install-hooks
     isk = sub.add_parser(
         "install-skill",
-        help="Install agent-bus SKILL.md and .gitignore entry into a repository",
+        help="Install agent-bus SKILL.md into a repository or globally (~/.agents/skills)",
     )
+    isk.add_argument("--repo-dir", default=None)
     isk.add_argument(
-        "--repo-dir",
-        default=None,
-        help="Target repository root (default: detected git root or cwd)",
-    )
-    isk.add_argument(
-        "--no-claude-link",
+        "--global",
+        dest="global_install",
         action="store_true",
-        help="Skip creating .claude/skills/agent-bus symlink",
+        help="Install globally under ~/.agents/skills and ~/.claude/skills",
     )
-    isk.add_argument(
-        "--no-gitignore",
+    isk.add_argument("--no-claude-link", action="store_true")
+    isk.add_argument("--no-gitignore", action="store_true")
+
+    ihk = sub.add_parser(
+        "install-hooks",
+        help="Install passive wake-up hook (.claude/settings.json) and optional git pre-commit claim guard",
+    )
+    ihk.add_argument("--repo-dir", default=None)
+    ihk.add_argument("--global", dest="global_install", action="store_true")
+    ihk.add_argument(
+        "--git",
         action="store_true",
-        help="Skip adding /.agent-bus/ to .gitignore",
+        help="Also add 'agent-bus check-claims --staged' to git pre-commit hook",
     )
 
     return p
@@ -1744,6 +2935,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "install-skill":
             res = install_skill(
                 repo_dir=args.repo_dir,
+                global_install=args.global_install,
                 link_claude=not args.no_claude_link,
                 update_gitignore=not args.no_gitignore,
             )
@@ -1753,11 +2945,69 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"installed {res['skill_path']}")
                 if res["claude_link"]:
                     print(f"linked {res['claude_link']}")
+                if res.get("codex_link"):
+                    print(f"linked {res['codex_link']}")
                 if res["gitignore_updated"]:
                     print("updated .gitignore")
             return 0
 
+        if args.cmd == "install-hooks":
+            res = install_hooks(
+                repo_dir=args.repo_dir,
+                global_install=args.global_install,
+                git_pre_commit=args.git,
+            )
+            if args.json:
+                print(_dump_json(res))
+            else:
+                state = "updated" if res["claude_hook_added"] else "already configured"
+                print(f"claude hook ({state}): {res['claude_settings']}")
+                if res["git_hook_path"]:
+                    gstate = (
+                        "updated" if res["git_hook_added"] else "already configured"
+                    )
+                    print(f"git pre-commit ({gstate}): {res['git_hook_path']}")
+            return 0
+
         bus = AgentBus(resolve_bus_dir(args.bus_dir))
+
+        if args.cmd == "mcp":
+            return serve_mcp(bus)
+
+        if args.cmd == "check":
+            ref = args.me or os.environ.get("AGENT_BUS_AS")
+            msgs = bus.check(
+                session_ref=ref,
+                mark_read=args.mark_read,
+                if_registered=args.if_registered,
+                limit=args.limit,
+            )
+            if args.json:
+                print(_dump_json(msgs))
+            elif msgs:
+                who = (ref or "").strip()
+                print(f"[agent-bus] {len(msgs)} unread for {who}:")
+                _print_messages(msgs, as_json=False, viewer_name=who.lower())
+            return 0
+
+        if args.cmd == "check-claims":
+            paths = list(args.paths)
+            if args.staged:
+                paths.extend(_staged_git_files())
+            excl = args.me or os.environ.get("AGENT_BUS_AS")
+            conflicts = bus.check_claims(paths, exclude_session=excl)
+            if args.json:
+                print(_dump_json(conflicts))
+            elif conflicts:
+                for item in conflicts:
+                    c = item["claim"]
+                    note = f" — {c['note']}" if c.get("note") else ""
+                    print(
+                        f"claim conflict: {item['target']} overlaps {c['resource']} "
+                        f"held by {c['holder_name']} ({c['holder_provider']}) until {c['expires_at']}{note}",
+                        file=sys.stderr,
+                    )
+            return 1 if conflicts else 0
 
         if args.cmd == "register":
             if args.sync:
@@ -1768,6 +3018,7 @@ def main(argv: list[str] | None = None) -> int:
                     model=args.model,
                     summary=args.summary,
                     session_id=args.session_id,
+                    topics=args.topic,
                     mark_read=True,
                     stale_minutes=args.stale_minutes,
                     limit=args.limit,
@@ -1781,11 +3032,37 @@ def main(argv: list[str] | None = None) -> int:
                 model=args.model,
                 summary=args.summary,
                 session_id=args.session_id,
+                topics=args.topic,
             )
             if args.json:
                 print(_dump_json(row))
             else:
-                print(f"ok {row['name']} ({row['id']})")
+                topics = (
+                    f" {' '.join('#' + t for t in row['topics'])}"
+                    if row.get("topics")
+                    else ""
+                )
+                print(f"ok {row['name']} ({row['id']}){topics}")
+            return 0
+
+        if args.cmd == "subscribe":
+            topics = bus.subscribe(session_ref=_require_me(args.me), topics=args.topics)
+            if args.json:
+                print(_dump_json({"topics": topics}))
+            else:
+                print(f"topics: {' '.join('#' + t for t in topics) or '(none)'}")
+            return 0
+
+        if args.cmd == "unsubscribe":
+            topics = bus.unsubscribe(
+                session_ref=_require_me(args.me),
+                topics=args.topics,
+                unsubscribe_all=args.unsub_all,
+            )
+            if args.json:
+                print(_dump_json({"topics": topics}))
+            else:
+                print(f"topics: {' '.join('#' + t for t in topics) or '(none)'}")
             return 0
 
         if args.cmd == "sessions":
@@ -1841,7 +3118,16 @@ def main(argv: list[str] | None = None) -> int:
                 reply_to=args.reply_to,
                 refs=args.ref,
             )
+            warn = msg.get("target_warning")
             if args.wait is not None:
+                if warn and "status=done" in warn:
+                    if args.json:
+                        print(_dump_json({"sent": msg, "replies": []}))
+                    else:
+                        print(
+                            f"sent #{msg['id']} [{msg['thread_id']}] (warn: {warn}; skipping wait)"
+                        )
+                    return 124
                 replies = bus.wait_for_messages(
                     session_ref=me,
                     reply_to=msg["id"],
@@ -1856,14 +3142,16 @@ def main(argv: list[str] | None = None) -> int:
                         replies, as_json=False, viewer_name=msg["from_name"]
                     )
                 else:
+                    w_sfx = f"; {warn}" if warn else ""
                     print(
-                        f"sent #{msg['id']} [{msg['thread_id']}] (timeout waiting for reply)"
+                        f"sent #{msg['id']} [{msg['thread_id']}] (timeout waiting for reply{w_sfx})"
                     )
                 return 0 if replies else 124
             if args.json:
                 print(_dump_json(msg))
             else:
-                print(f"sent #{msg['id']} [{msg['thread_id']}]")
+                w_sfx = f" (warn: {warn})" if warn else ""
+                print(f"sent #{msg['id']} [{msg['thread_id']}]{w_sfx}")
             return 0
 
         if args.cmd == "inbox":
@@ -1874,6 +3162,7 @@ def main(argv: list[str] | None = None) -> int:
                 since_id=args.since,
                 from_ref=args.from_ref,
                 thread_id=args.thread,
+                topic=args.topic,
                 reply_to=args.reply_to,
                 limit=args.limit,
                 mark_read=args.mark_read,
@@ -1890,6 +3179,7 @@ def main(argv: list[str] | None = None) -> int:
                 since_id=args.since,
                 from_ref=args.from_ref,
                 thread_id=args.thread,
+                topic=args.topic,
                 reply_to=args.reply_to,
                 mark_read=not args.no_mark_read,
             )
@@ -1908,10 +3198,91 @@ def main(argv: list[str] | None = None) -> int:
             _print_messages(bus.get_thread(args.thread_id), as_json=args.json)
             return 0
 
+        if args.cmd == "topic":
+            _print_messages(
+                bus.get_topic(args.topic_name, limit=args.limit), as_json=args.json
+            )
+            return 0
+
         if args.cmd == "log":
             _print_messages(
-                bus.recent_log(limit=args.limit, kind=args.kind), as_json=args.json
+                bus.recent_log(limit=args.limit, kind=args.kind, topic=args.topic),
+                as_json=args.json,
             )
+            return 0
+
+        if args.cmd == "search":
+            res = bus.search(" ".join(args.query), scope=args.scope, limit=args.limit)
+            if args.json:
+                print(_dump_json(res))
+            else:
+                msgs, notes = res["messages"], res["notes"]
+                if not msgs and not notes:
+                    print("(no matches)")
+                if notes:
+                    print("notes:")
+                    for n in notes:
+                        first = n["value"].splitlines()[0][:80] if n["value"] else ""
+                        print(
+                            f"  {n['key']} v{n['version']} ({n['updated_by']}) — {first}"
+                        )
+                if msgs:
+                    print("messages:")
+                    _print_messages(msgs, as_json=False)
+            return 0
+
+        if args.cmd == "watch":
+            msgs = bus.recent_log(limit=args.limit, topic=args.topic)
+            last_id = msgs[-1]["id"] if msgs else 0
+            if msgs:
+                _print_messages(msgs, as_json=args.json)
+            if args.once:
+                return 0
+            last_sig = bus._db_signature()
+            try:
+                while True:
+                    time.sleep(max(0.1, args.interval))
+                    sig = bus._db_signature()
+                    if sig is not None and sig == last_sig:
+                        continue
+                    last_sig = sig
+                    new_msgs = bus.recent_log(
+                        limit=50, since_id=last_id, topic=args.topic
+                    )
+                    if new_msgs:
+                        last_id = new_msgs[-1]["id"]
+                        _print_messages(new_msgs, as_json=args.json)
+                        sys.stdout.flush()
+            except KeyboardInterrupt:
+                return 0
+
+        if args.cmd == "export":
+            if args.json:
+                data = {
+                    "sessions": bus.list_sessions(include_all=False),
+                    "claims": bus.list_claims(),
+                    "notes": bus.note_list(),
+                    "messages": (
+                        bus.get_thread(args.thread)
+                        if args.thread
+                        else (
+                            bus.get_topic(args.topic, limit=args.limit)
+                            if args.topic
+                            else bus.recent_log(limit=args.limit)
+                        )
+                    ),
+                }
+                text = _dump_json(data)
+            else:
+                text = bus.export_markdown(
+                    thread_id=args.thread, topic=args.topic, limit=args.limit
+                )
+            if args.output:
+                with open(args.output, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                print(f"exported {args.output}")
+            else:
+                print(text, end="" if text.endswith("\n") else "\n")
             return 0
 
         if args.cmd == "note":

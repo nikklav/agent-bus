@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -414,3 +416,384 @@ def test_install_skill_creates_skill_symlink_and_gitignore(tmp_path):
     res2 = bus_mod.install_skill(repo_dir=str(repo))
     assert res2["gitignore_updated"] is False
     assert (repo / ".gitignore").read_text(encoding="utf-8").count("/.agent-bus/") == 1
+
+
+def test_global_install_skill_and_hooks_idempotent(tmp_path, monkeypatch):
+    fake_home = tmp_path / "home"
+    (fake_home / ".codex").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    res = bus_mod.install_skill(global_install=True)
+    assert Path(res["skill_path"]).is_file()
+    assert Path(res["claude_link"]).is_symlink()
+    assert Path(res["codex_link"]).is_symlink()
+    assert not (fake_home / ".gitignore").exists()
+
+    # Repo hooks preserve existing settings.json keys and install git pre-commit guard.
+    repo = tmp_path / "hook-repo"
+    (repo / ".git").mkdir(parents=True)
+    (repo / ".claude").mkdir(parents=True)
+    (repo / ".claude" / "settings.json").write_text(
+        json.dumps({"permissions": {"allow": ["Bash"]}}), encoding="utf-8"
+    )
+    h1 = bus_mod.install_hooks(repo_dir=str(repo), git_pre_commit=True)
+    assert h1["claude_hook_added"] is True
+    assert h1["git_hook_added"] is True
+    saved = json.loads((repo / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    assert saved["permissions"] == {"allow": ["Bash"]}
+    assert "agent-bus check" in json.dumps(saved["hooks"]["UserPromptSubmit"])
+    hook_file = Path(h1["git_hook_path"])
+    assert hook_file.is_file() and os.access(hook_file, os.X_OK)
+
+    # Idempotent on second run.
+    h2 = bus_mod.install_hooks(repo_dir=str(repo), git_pre_commit=True)
+    assert h2["claude_hook_added"] is False
+    assert h2["git_hook_added"] is False
+
+
+def test_v1_schema_migrates_cleanly_to_v2(tmp_path):
+    bus_dir = tmp_path / "legacy-v1"
+    bus_dir.mkdir()
+    db_file = bus_dir / "bus.db"
+    conn = sqlite3.connect(db_file)
+    conn.executescript(
+        """
+        CREATE TABLE sessions (
+            id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, provider TEXT NOT NULL,
+            model TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '',
+            cwd TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'active', summary TEXT NOT NULL DEFAULT '',
+            last_seen_msg_id INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL, heartbeat_at TEXT NOT NULL
+        );
+        CREATE TABLE messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL,
+            reply_to INTEGER, from_session TEXT NOT NULL, to_session TEXT,
+            kind TEXT NOT NULL DEFAULT 'note', subject TEXT NOT NULL DEFAULT '',
+            body TEXT NOT NULL, refs_json TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL, acked_at TEXT
+        );
+        CREATE TABLE notes (
+            key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_by TEXT NOT NULL,
+            version INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE claims (
+            resource TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+            note TEXT NOT NULL DEFAULT '', claimed_at TEXT NOT NULL, expires_at TEXT NOT NULL
+        );
+        INSERT INTO sessions VALUES (
+            's-1', 'claude-a', 'claude-code', '', '', '', '', 'active', '', 0,
+            '2026-12-15T00:00:00.000000Z', '2026-12-15T00:00:00.000000Z'
+        );
+        INSERT INTO messages (thread_id, from_session, to_session, kind, subject, body, refs_json, created_at)
+        VALUES ('t-1', 's-1', NULL, 'note', 'legacy', 'hello from v1', '[]', '2026-12-15T00:00:00.000000Z');
+        PRAGMA user_version = 1;
+        """
+    )
+    conn.close()
+
+    bus = AgentBus(bus_dir)
+    bus.register(name="codex-b", provider="codex", topics=["auth"])
+    snap = bus.sync(session_ref="codex-b", mark_read=True)
+    assert [m["body"] for m in snap["unread"]] == ["hello from v1"]
+    bus.send(from_ref="claude-a", to_ref="#auth", body="migrated topic msg")
+    assert len(bus.get_topic("auth")) == 1
+
+
+def test_topics_deliver_only_to_subscribers(bus):
+    bus.register(name="publisher", provider="claude-code")
+    bus.register(name="sub-auth", provider="codex", topics=["auth"])
+    bus.register(name="other-ui", provider="antigravity", topics=["ui"])
+
+    msg = bus.send(
+        from_ref="publisher",
+        to_ref="#auth",
+        kind="decision",
+        subject="JWT expiry",
+        body="Use 15m access tokens",
+    )
+    assert msg["to_name"] == "#auth"
+
+    # Subscriber receives it; non-subscriber on #ui does not get spammed.
+    assert [m["id"] for m in bus.inbox(session_ref="sub-auth", unread_only=True)] == [
+        msg["id"]
+    ]
+    assert bus.inbox(session_ref="other-ui", unread_only=True) == []
+
+    # Dynamic subscribe / unsubscribe.
+    assert bus.subscribe(session_ref="other-ui", topics=["#auth", "api"]) == [
+        "api",
+        "auth",
+        "ui",
+    ]
+    assert bus.unsubscribe(session_ref="other-ui", topics=["ui"]) == ["api", "auth"]
+
+
+def test_path_directory_and_glob_claim_overlaps_and_check_claims(tmp_path):
+    empty_bus = AgentBus(tmp_path / "nonexistent-bus")
+    # Fast path: check_claims returns [] without creating bus.db on disk.
+    assert empty_bus.check_claims(["src/api/users.py"]) == []
+    assert not os.path.exists(empty_bus.db_path)
+
+    bus = AgentBus(tmp_path / "claim-bus")
+    bus.register(name="claude-1", provider="claude-code")
+    bus.register(name="codex-2", provider="codex")
+
+    # Directory claim blocks nested files (with or without file: prefix), not sibling prefix names.
+    bus.claim(session_ref="claude-1", resource="file:src/api/", note="refactoring api")
+    with pytest.raises(RuntimeError, match="conflicts with 'file:src/api/'"):
+        bus.claim(session_ref="codex-2", resource="src/api/v2/users.py")
+    # Sibling directory with shared string prefix must NOT false-positive.
+    bus.claim(session_ref="codex-2", resource="src/api_v2/users.py")
+    # Different scheme must NOT collide with file namespace.
+    bus.claim(session_ref="codex-2", resource="db:src/api")
+
+    # Glob claim blocks matching nested paths at zero or more directory levels.
+    bus.claim(session_ref="claude-1", resource="frontend/**/*.tsx")
+    with pytest.raises(RuntimeError, match="conflicts with"):
+        bus.claim(session_ref="codex-2", resource="frontend/App.tsx")
+    with pytest.raises(RuntimeError, match="conflicts with"):
+        bus.claim(session_ref="codex-2", resource="frontend/components/Button.tsx")
+    bus.claim(session_ref="codex-2", resource="frontend/utils/format.ts")
+
+    # check_claims excludes own claims and reports peer conflicts.
+    assert bus.check_claims(["src/api/items.py"], exclude_session="claude-1") == []
+    conflicts = bus.check_claims(
+        ["src/api/items.py", "README.md"], exclude_session="codex-2"
+    )
+    assert [c["target"] for c in conflicts] == ["src/api/items.py"]
+
+
+def test_passive_check_dead_peer_warning_search_and_export(tmp_path):
+    bus_dir = str(tmp_path / "feature-bus")
+
+    # CLI check before DB exists prints 0 bytes and exits 0.
+    p0 = subprocess.run(
+        [
+            sys.executable,
+            str(CLI_PATH),
+            "--bus-dir",
+            bus_dir,
+            "check",
+            "--if-registered",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        env={**os.environ, "AGENT_BUS_AS": ""},
+    )
+    assert p0.stdout == ""
+
+    bus = AgentBus(bus_dir)
+    bus.register(name="claude-a", provider="claude-code", role="backend")
+    bus.register(name="codex-b", provider="codex", role="frontend")
+    bus.note_set(
+        session_ref="claude-a",
+        key="pagination-spec",
+        value="Return next_cursor and 100%_coverage on /items",
+    )
+    bus.send(
+        from_ref="claude-a",
+        to_ref="codex-b",
+        kind="request",
+        subject="wire next_cursor",
+        body="Check backend/items.py --reply-to flag",
+        refs=["backend/items.py"],
+    )
+
+    # CLI check prints unread once, then 0 bytes when already marked read.
+    p1 = subprocess.run(
+        [
+            sys.executable,
+            str(CLI_PATH),
+            "--bus-dir",
+            bus_dir,
+            "check",
+            "--as",
+            "codex-b",
+            "--mark-read",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "[agent-bus] 1 unread for codex-b:" in p1.stdout
+    p2 = subprocess.run(
+        [
+            sys.executable,
+            str(CLI_PATH),
+            "--bus-dir",
+            bus_dir,
+            "check",
+            "--as",
+            "codex-b",
+            "--mark-read",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert p2.stdout == ""
+
+    # Search handles punctuation, %, _, flags, and file paths without syntax errors.
+    hits = bus.search("next_cursor 100%_coverage --reply-to backend/items.py")
+    assert len(hits["notes"]) == 1
+    assert hits["notes"][0]["key"] == "pagination-spec"
+    assert len(hits["messages"]) == 1
+
+    # Export produces clean Markdown summary.
+    md = bus.export_markdown()
+    assert "# Agent Bus Export" in md
+    assert "pagination-spec" in md
+    assert "wire next_cursor" in md
+
+    # Leaving marks codex-b done; send --wait to a done peer warns and skips blocking.
+    bus.leave(session_ref="codex-b", summary="finished")
+    t0 = time.monotonic()
+    p_dead = subprocess.run(
+        [
+            sys.executable,
+            str(CLI_PATH),
+            "--bus-dir",
+            bus_dir,
+            "send",
+            "--as",
+            "claude-a",
+            "--to",
+            "codex-b",
+            "--wait",
+            "5",
+            "still there?",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_dead.returncode == 124
+    assert (time.monotonic() - t0) < 1.5
+    assert "status=done" in p_dead.stdout
+
+
+def test_mcp_stdio_server_jsonl_and_content_length_framing(tmp_path):
+    bus = AgentBus(tmp_path / "mcp-bus")
+
+    # 1. Newline-delimited JSON-RPC 2.0 (MCP standard stdio framing)
+    requests = [
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05"},
+        },
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "bus_register",
+                "arguments": {
+                    "name": "claude-mcp",
+                    "provider": "claude-code",
+                    "topics": ["api"],
+                },
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "bus_register",
+                "arguments": {
+                    "name": "codex-mcp",
+                    "provider": "codex",
+                    "topics": ["api"],
+                },
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "bus_send",
+                "arguments": {
+                    "as_session": "claude-mcp",
+                    "to": "#api",
+                    "kind": "request",
+                    "body": "schema ready",
+                },
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "bus_sync",
+                "arguments": {"as_session": "codex-mcp", "mark_read": True},
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "bus_claim",
+                "arguments": {
+                    "action": "claim",
+                    "as_session": "claude-mcp",
+                    "resources": ["src/schema/"],
+                },
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "bus_claim",
+                "arguments": {
+                    "action": "claim",
+                    "as_session": "codex-mcp",
+                    "resources": ["src/schema/models.py"],
+                },
+            },
+        },
+    ]
+    in_buf = io.BytesIO("".join(json.dumps(r) + "\n" for r in requests).encode("utf-8"))
+    out_buf = io.BytesIO()
+    assert bus_mod.serve_mcp(bus, in_stream=in_buf, out_stream=out_buf) == 0
+
+    responses = [
+        json.loads(line)
+        for line in out_buf.getvalue().decode("utf-8").splitlines()
+        if line.strip()
+    ]
+    # Notification produces no response -> 8 responses for 9 messages.
+    assert [r["id"] for r in responses] == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert responses[0]["result"]["serverInfo"]["name"] == "sqlite-agent-bus"
+    assert len(responses[1]["result"]["tools"]) == 6
+
+    sync_payload = json.loads(responses[5]["result"]["content"][0]["text"])
+    assert [m["body"] for m in sync_payload["unread"]] == ["schema ready"]
+
+    # Conflicting claim returns MCP tool isError=True without crashing the server.
+    assert responses[7]["result"]["isError"] is True
+    assert "conflicts with" in responses[7]["result"]["content"][0]["text"]
+
+    # 2. Content-Length header framing compatibility
+    ping_bytes = json.dumps({"jsonrpc": "2.0", "id": 99, "method": "ping"}).encode(
+        "utf-8"
+    )
+    cl_in = io.BytesIO(
+        f"Content-Length: {len(ping_bytes)}\r\n\r\n".encode("ascii") + ping_bytes
+    )
+    cl_out = io.BytesIO()
+    assert bus_mod.serve_mcp(bus, in_stream=cl_in, out_stream=cl_out) == 0
+    raw_resp = cl_out.getvalue()
+    assert raw_resp.startswith(b"Content-Length: ")
+    body_resp = json.loads(raw_resp.split(b"\r\n\r\n", 1)[1].decode("utf-8"))
+    assert body_resp == {"jsonrpc": "2.0", "id": 99, "result": {}}

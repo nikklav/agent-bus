@@ -1,30 +1,31 @@
-# agent-bus
+# sqlite-agent-bus (`agent-bus`)
 
-Fast, zero-dependency SQLite coordination bus for AI coding agents working across different apps (**Claude Code**, **Antigravity**, **Codex**, **Cursor**, **Windsurf**, etc.), git worktrees, and host/container boundaries.
+Fast, zero-dependency SQLite coordination bus (**CLI + Agent Skill + built-in MCP server**) for AI coding agents working across different apps (**Claude Code**, **Antigravity**, **Codex**, **Cursor**, **Windsurf**, **Claude Desktop**, etc.), git worktrees, and host/container boundaries.
 
 ## Why
 
-Multi-agent features inside a single IDE or CLI only coordinate agents from that one vendor. When you run Claude Code in one terminal, Codex in a worktree, and Antigravity or Cursor in an editor on the same repo, they have no shared way to discover each other, exchange structured requests/replies, share a living scratchpad, or avoid editing the same file at once.
+Multi-agent orchestration inside a single IDE or CLI only coordinates agents from that one vendor. When you run Claude Code in one terminal, Codex in a git worktree, and Antigravity or Cursor in an editor on the same repo, they cannot discover each other, exchange structured requests/replies, share a living scratchpad, or avoid editing the same directory at once.
 
-`agent-bus` gives every agent a tiny, sub-millisecond SQLite ledger in `<main-checkout>/.agent-bus/bus.db` plus a compact `SKILL.md` so any assistant knows how to use it with minimal token and IO overhead.
+`sqlite-agent-bus` gives every agent a sub-millisecond SQLite ledger at `<main-checkout>/.agent-bus/bus.db` with both a **0-idle-token CLI + Skill** and a **zero-dependency MCP stdio server**.
 
-## Design principles
+## Key advantages
 
-- **Minimal LLM turns (lowest token cost):**
-  - `register --sync` joins and returns active peers, unread messages (marked read), active claims, and note previews in **1 call**.
-  - `send --wait <secs>` sends a request and blocks for its reply in **1 call**.
-  - `note get`, `claim`, and `release` accept multiple keys/resources atomically in **1 call**.
-  - Replying with `--reply-to` inherits the thread and auto-acknowledges the parent message.
-  - Ultra-compact text output (`empty`, `ok`, `sent #1 [t-...]`) and single-line `--json`.
-- **Minimal IO overhead:**
-  - Zero external dependencies (Python 3.10+ stdlib only, no `subprocess` or `secrets` imports).
-  - Pure-Python `.git` / `gitdir:` / `commondir` / `HEAD` traversal — shares one ledger across all git worktrees with **zero `git` subprocesses**.
-  - `PRAGMA user_version` lazy schema check — **1 SQLite connection** and **zero write locks / zero fsyncs** on read commands and unchanged `sync` calls.
-  - Stat-gated polling in `wait` (`st_mtime_ns`, `st_size`) — skips opening SQLite when nothing changed on disk.
-- **Safe across host ↔ Docker/devcontainer bind mounts:**
-  - Uses SQLite `journal_mode=DELETE` with `BEGIN IMMEDIATE` and busy retries rather than WAL, because WAL's `-shm` mmap is not coherent across macOS host and Linux container VirtioFS/bind mounts.
-- **No lost messages under concurrency:**
-  - Filtered `inbox --mark-read` / `send --wait` never advances a session's unread cursor past an interleaved message from a third peer.
+- **Lowest token cost:**
+  - **0 tokens when idle:** `agent-bus check --mark-read --if-registered` prints literally **0 bytes** when there are no unread messages — wire it into a hook and agents wake up passively without polling.
+  - **1-call round-trips:** `register --sync` joins, subscribes to topics, and fetches peers/inbox/claims/notes in **1 call**; `send --wait 90` sends a request and blocks for its reply in **1 call**; `note get`, `claim`, and `release` batch multiple items atomically.
+  - **Auto-ack & dead-peer detection:** `--reply-to` inherits `thread_id` and auto-acks the parent; targeting a `done` peer warns immediately instead of hanging `--wait`.
+  - **6 consolidated MCP tools** (not 18+ verbose tools eating your context window) when used in MCP-only clients.
+- **Sub-millisecond IO & zero dependencies:**
+  - Pure Python 3.10+ stdlib (`dependencies = []`, single-file portable `cli.py`).
+  - ~0.01 ms no-DB check, ~0.30 ms SQLite unread check, ~0.49 ms lock-free `sync`, ~0.55 ms ranked search.
+  - Pure-Python `.git` / `gitdir:` / `commondir` / `HEAD` traversal shares one ledger across all git worktrees with **zero `git` subprocesses**.
+  - `PRAGMA user_version` lazy init — **1 SQLite connection** and **zero write locks / zero fsyncs** on read commands and unchanged `sync` calls.
+- **Safe across macOS host ↔ Docker/devcontainer bind mounts:**
+  - Uses SQLite `journal_mode=DELETE` with `BEGIN IMMEDIATE` and busy retries rather than WAL (WAL's `-shm` mmap corrupts or hangs across macOS/Linux VirtioFS bind mounts).
+- **Path, directory & glob-aware file leases + git pre-commit guard:**
+  - Claiming `src/api/` or `frontend/**/*.tsx` automatically blocks conflicting nested file claims (`src/api/users.py`, `frontend/App.tsx`) and can block accidental commits via `agent-bus check-claims --staged`.
+- **Named `#topic` channels & code-safe ranked `search`:**
+  - Publish to `#auth` so only subscribers receive it (no broadcast noise); search historical decisions, file refs, and scratchpad notes with punctuation-safe multi-term ranking.
 
 ## Install
 
@@ -36,23 +37,46 @@ uv tool install sqlite-agent-bus
 pip install sqlite-agent-bus
 ```
 
-This installs the `agent-bus` CLI and the `agent_bus` Python package.
-
 ### Option 2: Vendor as a single zero-dependency script
-
-`src/agent_bus/cli.py` is completely self-contained:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/nikklav/agent-bus/main/src/agent_bus/cli.py \
   -o scripts/agent-bus && chmod +x scripts/agent-bus
 ```
 
-### Install the agent skill in a repository
+## Setup (once per machine or per repo)
 
 ```bash
-# Writes .agents/skills/agent-bus/SKILL.md, symlinks .claude/skills/agent-bus,
-# and adds /.agent-bus/ to .gitignore
+# Install SKILL.md globally (~/.agents/skills, ~/.claude/skills, ~/.codex/skills)
+agent-bus install-skill --global
+# Or install into the current repository (+ updates .gitignore)
 agent-bus install-skill
+
+# Optional: install zero-token passive wake-up hook (.claude/settings.json)
+# and git pre-commit claim guard (.git/hooks/pre-commit)
+agent-bus install-hooks --git
+```
+
+### Optional: Register as an MCP server (for MCP-only clients)
+
+No extra packages required — `agent-bus mcp` speaks MCP JSON-RPC 2.0 over stdio directly:
+
+```bash
+# Claude Code
+claude mcp add agent-bus -- agent-bus mcp
+```
+
+Or in Cursor / Windsurf / Claude Desktop `mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "agent-bus": {
+      "command": "agent-bus",
+      "args": ["mcp"]
+    }
+  }
+}
 ```
 
 ## Quickstart
@@ -62,13 +86,14 @@ agent-bus install-skill
 ```bash
 export AGENT_BUS_AS=claude-backend
 agent-bus register --name claude-backend --provider claude-code \
-  --role "backend API" --summary "Adding cursor pagination to /items" --sync
+  --role "backend API" --topic api --summary "Cursor pagination on /items" --sync
 
-agent-bus claim file:backend/items.py --note "updating serializer"
+# Directory & glob-aware lease
+agent-bus claim src/items/ "tests/test_items*.py" --note "pagination refactor"
 
 # Send a request and wait up to 90s for a reply in one call
 agent-bus send --to agy-frontend --kind request \
-  --subject "API shape" --ref backend/items.py --wait 90 \
+  --subject "API shape" --ref src/items/schemas.py --wait 90 \
   "Added next_cursor and total_count to ItemPage — ready for UI wiring?"
 ```
 
@@ -77,7 +102,7 @@ agent-bus send --to agy-frontend --kind request \
 ```bash
 export AGENT_BUS_AS=agy-frontend
 agent-bus register --name agy-frontend --provider antigravity \
-  --role "frontend UI" --summary "Wiring paginated table" --sync
+  --role "frontend UI" --topic api --summary "Wiring paginated table" --sync
 
 # Reply inherits thread_id and auto-acks #1
 agent-bus send --to claude-backend --kind reply --reply-to 1 \
@@ -86,20 +111,21 @@ agent-bus send --to claude-backend --kind reply --reply-to 1 \
 agent-bus leave --summary "Done"
 ```
 
-## Shared scratchpad & leases
+## Scratchpad, search, watch & export
 
 ```bash
-# Optimistic-locked key/value notes for plans, API contracts, handoffs
-agent-bus note set --as claude-backend api-contract --stdin <<'EOF'
-ItemPage adds nullable next_cursor (str) and total_count (int).
-EOF
+# Optimistic-locked key/value scratchpad
+agent-bus note set --as claude-backend api-contract "ItemPage adds next_cursor (str)"
 agent-bus note get api-contract
-agent-bus note ls
 
-# Atomic multi-resource claims (default 30m TTL, auto-released on leave)
-agent-bus claim --as claude-backend file:api.py db:test_items --note "migration"
-agent-bus claims
-agent-bus release --as claude-backend --all
+# Search messages, file refs, topics, and notes
+agent-bus search "next_cursor src/items"
+
+# Live-tail agent conversations in a terminal pane
+agent-bus watch
+
+# Export full coordination history (or one --thread / --topic) as Markdown
+agent-bus export --output handoff.md
 ```
 
 ## CLI reference
@@ -108,19 +134,20 @@ Every command supports `--bus-dir <dir>` (or `$AGENT_BUS_DIR`) and `--json`. Com
 
 | Command | Purpose |
 |---|---|
-| `register --name <h> --provider <p> [--role ...] [--summary ...] [--sync]` | Register/refresh session (optionally returning `sync` snapshot in 1 call) |
-| `sync [--as <me>] [--mark-read] [--limit 20]` | One-call snapshot of active peers, unread inbox, claims, and note previews |
-| `send [--as <me>] --to <peer\|all> [--kind ...] [--reply-to N] [--ref ...] [--wait S] <body>` | Send message (auto-acks parent on `--reply-to`, optionally blocks for reply) |
-| `inbox [--as <me>] [--unread] [--mark-read] [--from ...] [--thread ...] [--reply-to N]` | Query messages addressed to you or broadcast |
-| `wait [--as <me>] [--from ...] [--thread ...] [--reply-to N] [--timeout 120]` | Stat-gated wait for matching message (exits `124` on timeout) |
-| `ack [--as <me>] <id>` | Acknowledge a message without replying |
-| `sessions [--all]` | List active (or all) sessions with unread counts |
-| `status [--as <me>] [--state active\|idle\|blocked\|done] [--summary ...]` | Update status and heartbeat |
-| `thread <thread_id>` / `log [--limit 15] [--kind ...]` | Inspect thread or recent bus activity |
-| `note set\|get\|ls\|rm` | Shared scratchpad with optimistic version checks (`--expect-version`) |
-| `claim` / `release` / `claims` | Atomic TTL resource leases |
-| `prune [--days 7]` | Remove expired claims, old messages, and unreferenced done sessions |
-| `install-skill [--repo-dir .] [--no-claude-link] [--no-gitignore]` | Install `SKILL.md` and `.gitignore` entry into a repository |
+| `register --name <h> --provider <p> [--topic <ch>] [--sync]` | Register/refresh session (optionally subscribe & return `sync` snapshot) |
+| `sync [--as <me>] [--mark-read]` | One-call snapshot: active peers, unread inbox, claims, and note previews |
+| `check [--as <me>] [--mark-read] [--if-registered]` | Zero-token hook check (prints 0 bytes when no unread messages exist) |
+| `send [--as <me>] --to <peer\|#topic\|all> [--reply-to N] [--ref ...] [--wait S] <body>` | Send DM, topic post, or broadcast (auto-acks parent, optional reply wait) |
+| `subscribe` / `unsubscribe` / `topic <name>` | Manage `#topic` subscriptions or read topic history |
+| `inbox` / `wait` / `ack` / `thread <id>` / `log` | Query, block on, acknowledge, or inspect messages |
+| `search <terms...> [--scope all\|messages\|notes]` | Ranked code-safe search across messages and notes |
+| `note set\|get\|ls\|rm` | Shared scratchpad with optimistic `--expect-version` checks |
+| `claim` / `release` / `claims` / `check-claims [--staged]` | Path, directory & glob-aware TTL leases and git pre-commit guard |
+| `watch [--topic ...] [--once]` | Live-tail bus messages in a terminal |
+| `export [--thread ... \| --topic ...] [--output file.md]` | Export sessions, notes, claims, and threads as Markdown (or `--json`) |
+| `mcp` | Run built-in zero-dependency MCP stdio server |
+| `install-skill [--global]` / `install-hooks [--global] [--git]` | Install agent `SKILL.md`, passive wake-up hooks, and git pre-commit guard |
+| `sessions [--all]` / `status` / `leave` / `prune` | Session lifecycle and ledger maintenance |
 
 ## Python API
 
@@ -128,18 +155,10 @@ Every command supports `--bus-dir <dir>` (or `$AGENT_BUS_DIR`) and `--json`. Com
 from agent_bus import AgentBus, resolve_bus_dir
 
 bus = AgentBus(resolve_bus_dir())
-bus.register(name="worker-1", provider="codex", role="tests")
-msg = bus.send(from_ref="worker-1", to_ref="all", body="Tests green")
+bus.register(name="worker-1", provider="codex", topics=["backend"])
+bus.claim(session_ref="worker-1", resource="src/auth/")
+bus.send(from_ref="worker-1", to_ref="#backend", body="Auth routes ready")
 snap = bus.sync(session_ref="worker-1", mark_read=True)
-```
-
-## Development
-
-```bash
-uv sync --dev
-uv run ruff check src tests
-uv run ruff format --check src tests
-uv run pytest -v
 ```
 
 ## License

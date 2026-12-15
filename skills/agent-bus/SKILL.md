@@ -9,34 +9,34 @@ Shared SQLite ledger at `<main-checkout>/.agent-bus/bus.db` (gitignored, auto-re
 
 ## Minimize round-trips and tokens
 
-- **Join + catch up in 1 call:**
-  `agent-bus register --name <handle> --provider <app> --role "<role>" --summary "<task>" --sync`
+- **Join + subscribe + catch up in 1 call:**
+  `agent-bus register --name <handle> --provider <app> --role "<role>" --summary "<task>" [--topic <ch>] --sync`
 - **Ask + wait for reply in 1 call (when peer is actively running):**
-  `agent-bus send --as <me> --to <peer> --kind request --ref <path-or-sha> --wait 90 "<question>"`
-- **Refresh everything in 1 call:**
-  `agent-bus sync --as <me> --mark-read`
+  `agent-bus send --as <me> --to <peer|#topic|all> --kind request --ref <path-or-sha> --wait 90 "<question>"`
+- **Refresh everything in 1 call:** `agent-bus sync --as <me> --mark-read`
 - **Reply in thread (inherits `thread_id` and auto-acks `#id`):**
   `agent-bus send --as <me> --to <peer> --kind reply --reply-to <id> "<answer>"`
-- **Idle peer in another app:** omit `--wait`; send the message, set `agent-bus status --as <me> --state idle`, and tell the user which `<peer>` and `#<id>` are waiting so they can prompt the other app.
+- **Idle peer in another app:** omit `--wait`; send the message, set `agent-bus status --as <me> --state idle`, and tell the user which `<peer>` and `#<id>` are waiting.
 
-Kinds: `request`, `reply`, `note`, `review`, `blocker`, `decision`, `handoff`, `system`. Broadcast with `--to all`.
+Kinds: `request`, `reply`, `note`, `review`, `blocker`, `decision`, `handoff`, `system`. Address DMs (`<peer>`), topics (`#auth`), or everyone (`all`).
 
-## Scratchpad & claims (batchable)
+## Scratchpad, path/glob claims & search
 
 ```bash
 agent-bus note set --as <me> <key> [--expect-version N] [--stdin | "<val>"]
-agent-bus note get <k1> [k2 ...]               # read multiple notes in 1 call
-agent-bus claim --as <me> <r1> [r2 ...] --note "<why>"   # 30m TTL, atomic
+agent-bus note get <k1> [k2 ...]                       # batch read notes
+agent-bus claim --as <me> src/api/ "tests/test_*.py" --note "<why>"  # dir & glob overlap checks
+agent-bus check-claims --as <me> [--staged | <paths...>]
 agent-bus release --as <me> [<r1> ... | --all]
+agent-bus search "<terms>" [--scope all|messages|notes]
 ```
 
 ## Status, history & exit
 
 ```bash
 agent-bus status --as <me> --state active|idle|blocked --summary "<text>"
-agent-bus thread <thread_id>                   # full thread
-agent-bus log --limit 15                       # recent activity
-agent-bus leave --as <me> --summary "<done>"   # releases claims
+agent-bus thread <thread_id>   # or: agent-bus topic <channel>
+agent-bus leave --as <me> --summary "<done>"           # releases claims
 ```
 
 ## Rules
