@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sqlite-agent-bus"
-version = "0.3.0"
+version = "0.4.0"
 description = "Fast, zero-dependency SQLite coordination bus (CLI, Skill & MCP server) for cross-provider AI coding agents"
 readme = "README.md"
 license = "MIT"
@@ -57,9 +57,53 @@ packages = ["src/agent_bus"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "skills/agent-bus/SKILL.md" = "agent_bus/SKILL.md"
+"scripts/_hook_core.py" = "agent_bus/plugin_assets/_hook_core.py"
+"plugins/antigravity/assets/logo.png" = "agent_bus/plugin_assets/logo.png"
+"plugins/antigravity/plugin.json" = "agent_bus/plugin_assets/antigravity/plugin.json"
+"plugins/antigravity/hooks.json" = "agent_bus/plugin_assets/antigravity/hooks.json"
+"plugins/antigravity/README.md" = "agent_bus/plugin_assets/antigravity/README.md"
+"plugins/antigravity/rules/AGENTS.md" = "agent_bus/plugin_assets/antigravity/rules/AGENTS.md"
+"plugins/antigravity/skills/agent-bus/SKILL.md" = "agent_bus/plugin_assets/antigravity/skills/agent-bus/SKILL.md"
+"plugins/antigravity/scripts/hook.py" = "agent_bus/plugin_assets/antigravity/scripts/hook.py"
+"plugins/claude-code/.claude-plugin/plugin.json" = "agent_bus/plugin_assets/claude-code/.claude-plugin/plugin.json"
+"plugins/claude-code/hooks/hooks.json" = "agent_bus/plugin_assets/claude-code/hooks/hooks.json"
+"plugins/claude-code/README.md" = "agent_bus/plugin_assets/claude-code/README.md"
+"plugins/claude-code/skills/agent-bus/SKILL.md" = "agent_bus/plugin_assets/claude-code/skills/agent-bus/SKILL.md"
+"plugins/claude-code/scripts/hook.py" = "agent_bus/plugin_assets/claude-code/scripts/hook.py"
+"plugins/codex/.codex-plugin/plugin.json" = "agent_bus/plugin_assets/codex/.codex-plugin/plugin.json"
+"plugins/codex/hooks.json" = "agent_bus/plugin_assets/codex/hooks.json"
+"plugins/codex/README.md" = "agent_bus/plugin_assets/codex/README.md"
+"plugins/codex/skills/agent-bus/SKILL.md" = "agent_bus/plugin_assets/codex/skills/agent-bus/SKILL.md"
+"plugins/codex/scripts/hook.py" = "agent_bus/plugin_assets/codex/scripts/hook.py"
+"plugins/cursor/.cursor-plugin/plugin.json" = "agent_bus/plugin_assets/cursor/.cursor-plugin/plugin.json"
+"plugins/cursor/hooks/hooks.json" = "agent_bus/plugin_assets/cursor/hooks/hooks.json"
+"plugins/cursor/README.md" = "agent_bus/plugin_assets/cursor/README.md"
+"plugins/cursor/rules/agent-bus.mdc" = "agent_bus/plugin_assets/cursor/rules/agent-bus.mdc"
+"plugins/cursor/skills/agent-bus/SKILL.md" = "agent_bus/plugin_assets/cursor/skills/agent-bus/SKILL.md"
+"plugins/cursor/scripts/hook.py" = "agent_bus/plugin_assets/cursor/scripts/hook.py"
+"plugins/gemini-cli/gemini-extension.json" = "agent_bus/plugin_assets/gemini-cli/gemini-extension.json"
+"plugins/gemini-cli/GEMINI.md" = "agent_bus/plugin_assets/gemini-cli/GEMINI.md"
+"plugins/gemini-cli/hooks/hooks.json" = "agent_bus/plugin_assets/gemini-cli/hooks/hooks.json"
+"plugins/gemini-cli/README.md" = "agent_bus/plugin_assets/gemini-cli/README.md"
+"plugins/gemini-cli/skills/agent-bus/SKILL.md" = "agent_bus/plugin_assets/gemini-cli/skills/agent-bus/SKILL.md"
+"plugins/gemini-cli/scripts/hook.py" = "agent_bus/plugin_assets/gemini-cli/scripts/hook.py"
 
 [tool.hatch.build.targets.sdist]
-include = ["/src", "/tests", "/skills", "/README.md", "/LICENSE", "/CHANGELOG.md"]
+include = [
+    "/src",
+    "/tests",
+    "/skills",
+    "/scripts/_hook_core.py",
+    "/plugins",
+    "/README.md",
+    "/LICENSE",
+    "/CHANGELOG.md",
+]
+exclude = [
+    "/plugins/*/scripts/agent-bus",
+    "/plugins/*/scripts/_hook_core.py",
+    "/plugins/codex/assets/logo.png",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

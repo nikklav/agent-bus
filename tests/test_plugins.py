@@ -9,16 +9,17 @@ from pathlib import Path
 
 import pytest
 
-from agent_bus import __version__
+from agent_bus import __version__, install_plugin
+from agent_bus import main as cli_main
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGINS_DIR = REPO_ROOT / "plugins"
 CLI_SOURCE = REPO_ROOT / "src" / "agent_bus" / "cli.py"
 CORE_SOURCE = REPO_ROOT / "scripts" / "_hook_core.py"
-
-pytestmark = pytest.mark.skipif(
-    not PLUGINS_DIR.is_dir(),
-    reason="plugin bundles are not shipped in sdist",
+_HAS_REPO_MARKETPLACES = (REPO_ROOT / ".claude-plugin" / "marketplace.json").is_file()
+_REPO_ONLY = pytest.mark.skipif(
+    not _HAS_REPO_MARKETPLACES,
+    reason="repo marketplace and synced plugin bundles are not shipped in sdist",
 )
 
 
@@ -60,6 +61,7 @@ def _run_cli(cli_script: Path, cwd: Path, *args: str) -> str:
     return proc.stdout
 
 
+@_REPO_ONLY
 def test_manifests_and_marketplaces_are_valid() -> None:
     # Antigravity
     agy_root = PLUGINS_DIR / "antigravity"
@@ -174,6 +176,7 @@ def test_manifests_and_marketplaces_are_valid() -> None:
     }
 
 
+@_REPO_ONLY
 @pytest.mark.parametrize(
     "client", ["antigravity", "claude-code", "codex", "cursor", "gemini-cli"]
 )
@@ -187,6 +190,7 @@ def test_bundled_scripts_match_source(client: str) -> None:
     assert not (PLUGINS_DIR / client / "scripts" / "__pycache__").exists()
 
 
+@_REPO_ONLY
 def test_antigravity_hook_lifecycle(tmp_path: Path) -> None:
     plugin = PLUGINS_DIR / "antigravity"
     hook = plugin / "scripts" / "hook.py"
@@ -423,6 +427,7 @@ def test_antigravity_hook_lifecycle(tmp_path: Path) -> None:
     )
 
 
+@_REPO_ONLY
 def test_worktree_symlink_and_readonly_regressions(tmp_path: Path) -> None:
     plugin = PLUGINS_DIR / "antigravity"
     hook = plugin / "scripts" / "hook.py"
@@ -632,6 +637,7 @@ def test_worktree_symlink_and_readonly_regressions(tmp_path: Path) -> None:
     )
 
 
+@_REPO_ONLY
 def test_claude_code_hook_lifecycle(tmp_path: Path) -> None:
     plugin = PLUGINS_DIR / "claude-code"
     hook = plugin / "scripts" / "hook.py"
@@ -750,6 +756,7 @@ def test_claude_code_hook_lifecycle(tmp_path: Path) -> None:
     assert "agy-ui" in conflict["hookSpecificOutput"]["permissionDecisionReason"]
 
 
+@_REPO_ONLY
 def test_codex_hook_lifecycle(tmp_path: Path) -> None:
     plugin = PLUGINS_DIR / "codex"
     hook = plugin / "scripts" / "hook.py"
@@ -872,6 +879,7 @@ def test_codex_hook_lifecycle(tmp_path: Path) -> None:
     )
 
 
+@_REPO_ONLY
 def test_cursor_and_gemini_cli_hook_lifecycles(tmp_path: Path) -> None:
     # --- Cursor ---
     c_plugin = PLUGINS_DIR / "cursor"
@@ -1008,3 +1016,122 @@ def test_cursor_and_gemini_cli_hook_lifecycles(tmp_path: Path) -> None:
     )
     assert g_bt["decision"] == "deny"
     assert "claude-be" in g_bt["reason"]
+
+
+def test_install_plugin_all_auto_detect_codex_merge_and_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+
+    # Pre-seed an existing Codex marketplace with another plugin to verify merge preservation.
+    codex_plugins_dir = home / ".agents" / "plugins"
+    codex_plugins_dir.mkdir(parents=True)
+    existing_mkt = {
+        "name": "my-team",
+        "interface": {"displayName": "My Team"},
+        "plugins": [
+            {"name": "other-tool", "source": {"source": "local", "path": "./other"}}
+        ],
+    }
+    (codex_plugins_dir / "marketplace.json").write_text(
+        json.dumps(existing_mkt, indent=2), encoding="utf-8"
+    )
+
+    res = install_plugin(install_all=True, home_dir=str(home))
+    assert res["version"] == __version__
+    by_client = {item["client"]: item for item in res["installed"]}
+    assert set(by_client) == {
+        "antigravity",
+        "claude-code",
+        "codex",
+        "cursor",
+        "gemini-cli",
+    }
+
+    for client, item in by_client.items():
+        dest = Path(item["path"])
+        assert dest.is_dir()
+        cli_bin = dest / "scripts" / "agent-bus"
+        core_mod = dest / "scripts" / "_hook_core.py"
+        hook_bin = dest / "scripts" / "hook.py"
+        assert cli_bin.is_file() and os.access(cli_bin, os.X_OK)
+        assert core_mod.is_file()
+        assert hook_bin.is_file() and os.access(hook_bin, os.X_OK)
+        if client in ("antigravity", "codex"):
+            assert (dest / "assets" / "logo.png").is_file()
+        if _HAS_REPO_MARKETPLACES:
+            assert (
+                cli_bin.read_bytes()
+                == (PLUGINS_DIR / client / "scripts" / "agent-bus").read_bytes()
+            )
+            assert (
+                core_mod.read_bytes()
+                == (PLUGINS_DIR / client / "scripts" / "_hook_core.py").read_bytes()
+            )
+
+    # Verify Codex marketplace merge preserved existing plugin and registered agent-bus idempotently.
+    mkt_data = json.loads(
+        (codex_plugins_dir / "marketplace.json").read_text(encoding="utf-8")
+    )
+    assert mkt_data["name"] == "my-team"
+    names = [p["name"] for p in mkt_data["plugins"]]
+    assert names == ["other-tool", "agent-bus"]
+    install_plugin(clients=["codex"], home_dir=str(home))
+    mkt_data2 = json.loads(
+        (codex_plugins_dir / "marketplace.json").read_text(encoding="utf-8")
+    )
+    assert [p["name"] for p in mkt_data2["plugins"]] == ["other-tool", "agent-bus"]
+
+    # Verify an installed hook actually runs cleanly out of the box.
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    agy_hook = Path(by_client["antigravity"]["path"]) / "scripts" / "hook.py"
+    out = _run_hook(
+        agy_hook,
+        {
+            "conversationId": "c1",
+            "workspacePaths": [str(repo)],
+            "cwd": str(repo),
+            "hookEventName": "SessionStart",
+        },
+        cwd=agy_hook.parent.parent,
+    )
+    assert json.loads(out.stdout) == {}
+
+    # Auto-detection picks up only existing client dirs.
+    home2 = tmp_path / "home2"
+    (home2 / ".cursor").mkdir(parents=True)
+    (home2 / ".gemini" / "antigravity").mkdir(parents=True)
+    monkeypatch.setattr("shutil.which", lambda _cmd: None)
+    detected = install_plugin(home_dir=str(home2))
+    assert [i["client"] for i in detected["installed"]] == ["antigravity", "cursor"]
+
+    # No clients detected -> friendly ValueError.
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    with pytest.raises(
+        ValueError, match="no supported coding-agent directories detected"
+    ):
+        install_plugin(home_dir=str(empty_home))
+
+    # --target-dir works for a single client and rejects multiple clients.
+    custom = tmp_path / "custom-antigravity"
+    single = install_plugin(
+        clients=["antigravity"], target_dir=str(custom), home_dir=str(empty_home)
+    )
+    assert single["installed"][0]["path"] == str(custom.resolve())
+    assert (custom / "plugin.json").is_file()
+    with pytest.raises(ValueError, match="single client"):
+        install_plugin(
+            install_all=True, target_dir=str(custom), home_dir=str(empty_home)
+        )
+
+    # CLI invocation end-to-end with --json.
+    home3 = tmp_path / "home3"
+    home3.mkdir()
+    monkeypatch.setenv("HOME", str(home3))
+    rc = cli_main(["install-plugin", "--cursor", "--gemini", "--json"])
+    assert rc == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert [i["client"] for i in cli_out["installed"]] == ["cursor", "gemini-cli"]

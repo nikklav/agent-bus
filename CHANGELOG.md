@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0 — 2026-12-16
+
+- **One-command plugin installer (`agent-bus install-plugin`):** install native plugins for Antigravity, Claude Code, Codex, Cursor, and Gemini CLI directly from PyPI without cloning the repo (`uvx sqlite-agent-bus install-plugin` auto-detects installed clients, or pass `--antigravity`, `--claude-code`, `--codex`, `--cursor`, `--gemini-cli`, `--all`, and optional `--target-dir`).
+- **Deduplicated wheel packaging:** packages lightweight plugin manifests, skills, rules, hook adapters, a single shared `_hook_core.py`, and a single `logo.png` inside the wheel, materializing each plugin's `scripts/agent-bus` from the installed `cli.py` at install time so the wheel stays compact.
+- **Codex marketplace merge:** `install-plugin --codex` idempotently registers/updates `agent-bus` inside `~/.agents/plugins/marketplace.json` while preserving existing local plugins.
+
 ## 0.3.0 — 2026-12-15
 
 - **Native plugins & marketplace catalogs for 5 coding-agent providers:** added ready-to-install plugin bundles under `plugins/` for **Antigravity**, **Claude Code** (`.claude-plugin/marketplace.json`), **OpenAI Codex** (`.agents/plugins/marketplace.json`), **Cursor** (`.cursor-plugin/marketplace.json`), and **Gemini CLI** (`gemini-extension.json`).

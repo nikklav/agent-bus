@@ -25,7 +25,7 @@ import os
 import sys
 import time
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 _ASCII_LOWER_ALNUM = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
 _NAME_CHARS = _ASCII_LOWER_ALNUM | frozenset("_-")
@@ -1167,6 +1167,260 @@ def install_hooks(
         "git_hook_path": git_hook_path,
         "git_hook_added": git_hook_added,
     }
+
+
+PLUGIN_CLIENTS = ("antigravity", "claude-code", "codex", "cursor", "gemini-cli")
+_LOGO_CLIENTS = frozenset({"antigravity", "codex"})
+
+
+def _locate_plugin_assets_root() -> tuple[str, str, str]:
+    """Return ``(plugins_base_dir, hook_core_path, logo_path)``.
+
+    Works both from an installed wheel (``agent_bus/plugin_assets/``) and from
+    a source checkout (``plugins/`` + ``scripts/_hook_core.py``).
+    """
+    pkg_dir = os.path.dirname(os.path.abspath(__file__))
+    packaged = os.path.join(pkg_dir, "plugin_assets")
+    if os.path.isdir(packaged):
+        core_path = os.path.join(packaged, "_hook_core.py")
+        logo_path = os.path.join(packaged, "logo.png")
+        if os.path.isfile(core_path):
+            return packaged, core_path, logo_path
+
+    repo_root = os.path.normpath(os.path.join(pkg_dir, "..", ".."))
+    repo_plugins = os.path.join(repo_root, "plugins")
+    repo_core = os.path.join(repo_root, "scripts", "_hook_core.py")
+    repo_logo = os.path.join(repo_plugins, "antigravity", "assets", "logo.png")
+    if os.path.isdir(repo_plugins) and os.path.isfile(repo_core):
+        return repo_plugins, repo_core, repo_logo
+
+    raise FileNotFoundError(
+        "plugin assets are not bundled in standalone cli.py; "
+        "run 'uvx sqlite-agent-bus install-plugin ...' instead"
+    )
+
+
+def _detect_installed_plugin_clients(home_dir: str) -> list[str]:
+    import shutil
+
+    found: list[str] = []
+    if os.path.isdir(os.path.join(home_dir, ".gemini", "antigravity")) or os.path.isdir(
+        os.path.join(home_dir, ".gemini", "config", "plugins")
+    ):
+        found.append("antigravity")
+    if os.path.isdir(os.path.join(home_dir, ".claude")) or shutil.which("claude"):
+        found.append("claude-code")
+    if os.path.isdir(os.path.join(home_dir, ".codex")) or os.path.isdir(
+        os.path.join(home_dir, ".agents")
+    ):
+        found.append("codex")
+    if os.path.isdir(os.path.join(home_dir, ".cursor")):
+        found.append("cursor")
+    if os.path.isdir(os.path.join(home_dir, ".gemini", "extensions")) or shutil.which(
+        "gemini"
+    ):
+        found.append("gemini-cli")
+    return found
+
+
+def _default_plugin_dest(client: str, home_dir: str) -> str:
+    if client == "antigravity":
+        return os.path.join(home_dir, ".gemini", "config", "plugins", "agent-bus")
+    if client == "claude-code":
+        return os.path.join(home_dir, ".claude", "plugins", "local", "agent-bus")
+    if client == "codex":
+        return os.path.join(home_dir, ".agents", "plugins", "agent-bus")
+    if client == "cursor":
+        return os.path.join(home_dir, ".cursor", "plugins", "local", "agent-bus")
+    if client == "gemini-cli":
+        return os.path.join(home_dir, ".gemini", "extensions", "agent-bus")
+    raise ValueError(f"unknown plugin client {client!r}")
+
+
+def _update_codex_marketplace(plugins_parent: str, plugin_dir: str) -> str:
+    """Idempotently register agent-bus in a Codex marketplace.json."""
+    import json
+
+    mkt_path = os.path.join(plugins_parent, "marketplace.json")
+    data: dict = {}
+    if os.path.isfile(mkt_path):
+        with open(mkt_path, encoding="utf-8") as fh:
+            raw = fh.read().strip()
+            if raw:
+                loaded = json.loads(raw)
+                if isinstance(loaded, dict):
+                    data = loaded
+
+    if not data.get("name"):
+        data["name"] = "local-plugins"
+    if not isinstance(data.get("interface"), dict):
+        data["interface"] = {"displayName": "Local Plugins"}
+    if not isinstance(data.get("plugins"), list):
+        data["plugins"] = []
+
+    rel_path = os.path.relpath(plugin_dir, plugins_parent).replace(os.sep, "/")
+    if not rel_path.startswith("./") and not rel_path.startswith("../"):
+        rel_path = f"./{rel_path}"
+
+    entry = {
+        "name": "agent-bus",
+        "source": {"source": "local", "path": rel_path},
+        "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
+        "category": "Developer Tools",
+    }
+
+    plugins_list: list = data["plugins"]
+    replaced = False
+    for idx, existing in enumerate(plugins_list):
+        if isinstance(existing, dict) and existing.get("name") == "agent-bus":
+            plugins_list[idx] = entry
+            replaced = True
+            break
+    if not replaced:
+        plugins_list.append(entry)
+
+    os.makedirs(plugins_parent, exist_ok=True)
+    with open(mkt_path, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    return mkt_path
+
+
+def _copy_if_different(src_f: str, dst_f: str) -> None:
+    import shutil
+
+    if os.path.exists(dst_f) and os.path.realpath(src_f) == os.path.realpath(dst_f):
+        return
+    shutil.copyfile(src_f, dst_f)
+
+
+def _copy_plugin_bundle(
+    client: str,
+    src_dir: str,
+    dest_dir: str,
+    *,
+    cli_path: str,
+    core_path: str,
+    logo_path: str,
+) -> list[str]:
+    written: list[str] = []
+    os.makedirs(dest_dir, exist_ok=True)
+
+    for root, dirs, files in os.walk(src_dir):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        rel_root = os.path.relpath(root, src_dir)
+        out_root = dest_dir if rel_root == "." else os.path.join(dest_dir, rel_root)
+        os.makedirs(out_root, exist_ok=True)
+        for fname in files:
+            if fname.endswith((".pyc", ".pyo")):
+                continue
+            src_f = os.path.join(root, fname)
+            dst_f = os.path.join(out_root, fname)
+            _copy_if_different(src_f, dst_f)
+            written.append(dst_f)
+
+    scripts_dir = os.path.join(dest_dir, "scripts")
+    os.makedirs(scripts_dir, exist_ok=True)
+
+    cli_dst = os.path.join(scripts_dir, "agent-bus")
+    _copy_if_different(cli_path, cli_dst)
+    os.chmod(cli_dst, 0o755)
+    written.append(cli_dst)
+
+    core_dst = os.path.join(scripts_dir, "_hook_core.py")
+    _copy_if_different(core_path, core_dst)
+    written.append(core_dst)
+
+    hook_dst = os.path.join(scripts_dir, "hook.py")
+    if os.path.isfile(hook_dst):
+        os.chmod(hook_dst, 0o755)
+
+    if client in _LOGO_CLIENTS and os.path.isfile(logo_path):
+        assets_dir = os.path.join(dest_dir, "assets")
+        os.makedirs(assets_dir, exist_ok=True)
+        logo_dst = os.path.join(assets_dir, "logo.png")
+        _copy_if_different(logo_path, logo_dst)
+        written.append(logo_dst)
+
+    return written
+
+
+def install_plugin(
+    *,
+    clients: list[str] | None = None,
+    install_all: bool = False,
+    target_dir: str | None = None,
+    home_dir: str | None = None,
+) -> dict:
+    """Install native agent-bus plugin bundles for Antigravity, Claude Code, Codex, Cursor, and/or Gemini CLI."""
+    home = os.path.abspath(os.path.expanduser(home_dir or "~"))
+    assets_root, core_path, logo_path = _locate_plugin_assets_root()
+    cli_path = os.path.abspath(__file__)
+
+    selected: list[str] = []
+    if install_all:
+        selected = list(PLUGIN_CLIENTS)
+    elif clients:
+        for raw in clients:
+            c = raw.strip().lower()
+            if c == "gemini":
+                c = "gemini-cli"
+            elif c == "claude":
+                c = "claude-code"
+            if c not in PLUGIN_CLIENTS:
+                raise ValueError(
+                    f"unknown plugin client {raw!r}; choose from: {', '.join(PLUGIN_CLIENTS)}"
+                )
+            if c not in selected:
+                selected.append(c)
+    else:
+        selected = _detect_installed_plugin_clients(home)
+        if not selected:
+            raise ValueError(
+                "no supported coding-agent directories detected; pass one or more of "
+                "--antigravity, --claude-code, --codex, --cursor, --gemini-cli, or --all"
+            )
+
+    if target_dir and len(selected) != 1:
+        raise ValueError(
+            "--target-dir can only be used when installing a single client"
+        )
+
+    installed: list[dict] = []
+    for client in selected:
+        src_dir = os.path.join(assets_root, client)
+        if not os.path.isdir(src_dir):
+            raise FileNotFoundError(f"missing bundled plugin assets for {client!r}")
+        dest = (
+            os.path.abspath(os.path.expanduser(target_dir))
+            if target_dir
+            else _default_plugin_dest(client, home)
+        )
+        _copy_plugin_bundle(
+            client,
+            src_dir,
+            dest,
+            cli_path=cli_path,
+            core_path=core_path,
+            logo_path=logo_path,
+        )
+        rec: dict[str, str] = {"client": client, "path": dest}
+        if client == "codex" and not target_dir:
+            mkt = _update_codex_marketplace(os.path.dirname(dest), dest)
+            rec["marketplace"] = mkt
+        if client == "cursor":
+            rec["note"] = (
+                "Reload Cursor window (Cmd+Shift+P -> Developer: Reload Window)"
+            )
+        elif client == "claude-code":
+            rec["note"] = (
+                f"Run `claude --plugin-dir {dest}` or in Claude Code run "
+                "`/plugin marketplace add nikklav/agent-bus` then `/plugin install agent-bus@agent-bus`"
+            )
+        elif client == "codex":
+            rec["note"] = "Open Codex and approve agent-bus hooks when prompted"
+        installed.append(rec)
+
+    return {"version": __version__, "installed": installed}
 
 
 def _staged_git_files(cwd: str | None = None) -> list[str]:
@@ -3890,6 +4144,20 @@ def build_parser():
     ihk.add_argument("--git", action="store_true")
     ihk.add_argument("--as", dest="me", default=None)
 
+    ipl = sub.add_parser(
+        "install-plugin",
+        help="Install native plugin bundle(s) for Antigravity, Claude Code, Codex, Cursor, or Gemini CLI",
+    )
+    ipl.add_argument("--antigravity", action="store_true")
+    ipl.add_argument(
+        "--claude-code", "--claude", dest="claude_code", action="store_true"
+    )
+    ipl.add_argument("--codex", action="store_true")
+    ipl.add_argument("--cursor", action="store_true")
+    ipl.add_argument("--gemini-cli", "--gemini", dest="gemini_cli", action="store_true")
+    ipl.add_argument("--all", dest="install_all", action="store_true")
+    ipl.add_argument("--target-dir", default=None)
+
     return p
 
 
@@ -4125,6 +4393,28 @@ _CMD_SPECS: dict[str, tuple[dict[str, tuple[str, str]], dict[str, object]]] = {
             "--as": ("me", "str"),
         },
         {"repo_dir": None, "global_install": False, "git": False, "me": None},
+    ),
+    "install-plugin": (
+        {
+            "--antigravity": ("antigravity", "bool"),
+            "--claude-code": ("claude_code", "bool"),
+            "--claude": ("claude_code", "bool"),
+            "--codex": ("codex", "bool"),
+            "--cursor": ("cursor", "bool"),
+            "--gemini-cli": ("gemini_cli", "bool"),
+            "--gemini": ("gemini_cli", "bool"),
+            "--all": ("install_all", "bool"),
+            "--target-dir": ("target_dir", "str"),
+        },
+        {
+            "antigravity": False,
+            "claude_code": False,
+            "codex": False,
+            "cursor": False,
+            "gemini_cli": False,
+            "install_all": False,
+            "target_dir": None,
+        },
     ),
     "note:set": (
         {
@@ -4470,6 +4760,34 @@ def main(argv: list[str] | None = None) -> int:
                         "updated" if res["git_hook_added"] else "already configured"
                     )
                     print(f"git pre-commit ({gstate}): {res['git_hook_path']}")
+            return 0
+
+        if args.cmd == "install-plugin":
+            chosen = [
+                name
+                for flag, name in (
+                    (args.antigravity, "antigravity"),
+                    (args.claude_code, "claude-code"),
+                    (args.codex, "codex"),
+                    (args.cursor, "cursor"),
+                    (args.gemini_cli, "gemini-cli"),
+                )
+                if flag
+            ]
+            res = install_plugin(
+                clients=chosen or None,
+                install_all=args.install_all,
+                target_dir=args.target_dir,
+            )
+            if args.json:
+                print(_dump_json(res))
+            else:
+                for item in res["installed"]:
+                    print(f"installed {item['client']} plugin -> {item['path']}")
+                    if item.get("marketplace"):
+                        print(f"  updated marketplace: {item['marketplace']}")
+                    if item.get("note"):
+                        print(f"  note: {item['note']}")
             return 0
 
         # Zero-DB fast exit for check-claims (e.g. git pre-commit in repos without an active bus).

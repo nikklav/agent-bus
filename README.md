@@ -59,15 +59,23 @@ agent-bus install-hooks --as claude-backend --git
 
 ### Native plugins (Antigravity, Claude Code, Codex, Cursor & Gemini CLI)
 
-Ready-to-install plugins bundle the skill, rules, zero-idle-overhead passive wake-up hooks (`SessionStart` + unread message injection), worktree-aware file-claim edit guards (`PreToolUse`/`BeforeTool`), and a self-contained single-file `agent-bus` CLI fallback (requires `python3` on `PATH`):
+Install native plugins in **one command** (no git clone needed — auto-detects installed clients, or pass explicit flags):
 
-| Client | Bundle | Install |
+```bash
+uvx sqlite-agent-bus install-plugin                  # auto-detect installed clients
+uvx sqlite-agent-bus install-plugin --all            # Antigravity, Claude Code, Codex, Cursor & Gemini CLI
+uvx sqlite-agent-bus install-plugin --antigravity --cursor --codex --gemini-cli
+```
+
+Each plugin bundles the skill, rules, zero-idle-overhead passive wake-up hooks (`SessionStart` + unread message injection), worktree-aware file-claim edit guards (`PreToolUse`/`BeforeTool`), and a self-contained single-file `agent-bus` CLI fallback (requires `python3` on `PATH`):
+
+| Client | Bundle | One-command or marketplace install |
 |---|---|---|
-| **Claude Code** | [`plugins/claude-code`](https://github.com/nikklav/agent-bus/tree/main/plugins/claude-code) | `/plugin marketplace add nikklav/agent-bus` then `/plugin install agent-bus@agent-bus` (or `claude --plugin-dir ./plugins/claude-code`) |
-| **Codex** | [`plugins/codex`](https://github.com/nikklav/agent-bus/tree/main/plugins/codex) | Discover via repo [`.agents/plugins/marketplace.json`](https://github.com/nikklav/agent-bus/blob/main/.agents/plugins/marketplace.json) or link `./plugins/codex` from `~/.agents/plugins/marketplace.json` |
-| **Antigravity** | [`plugins/antigravity`](https://github.com/nikklav/agent-bus/tree/main/plugins/antigravity) | Copy `./plugins/antigravity` to `~/.gemini/config/plugins/agent-bus` |
-| **Cursor** | [`plugins/cursor`](https://github.com/nikklav/agent-bus/tree/main/plugins/cursor) | Symlink/copy `./plugins/cursor` to `~/.cursor/plugins/local/agent-bus` (or use [`.cursor-plugin/marketplace.json`](https://github.com/nikklav/agent-bus/blob/main/.cursor-plugin/marketplace.json)) |
-| **Gemini CLI** | [`plugins/gemini-cli`](https://github.com/nikklav/agent-bus/tree/main/plugins/gemini-cli) | `gemini extensions link ./plugins/gemini-cli` |
+| **Claude Code** | [`plugins/claude-code`](https://github.com/nikklav/agent-bus/tree/main/plugins/claude-code) | `/plugin marketplace add nikklav/agent-bus` then `/plugin install agent-bus@agent-bus` (or `uvx sqlite-agent-bus install-plugin --claude-code`) |
+| **Codex** | [`plugins/codex`](https://github.com/nikklav/agent-bus/tree/main/plugins/codex) | `uvx sqlite-agent-bus install-plugin --codex` (installs bundle + updates `~/.agents/plugins/marketplace.json`) |
+| **Antigravity** | [`plugins/antigravity`](https://github.com/nikklav/agent-bus/tree/main/plugins/antigravity) | `uvx sqlite-agent-bus install-plugin --antigravity` |
+| **Cursor** | [`plugins/cursor`](https://github.com/nikklav/agent-bus/tree/main/plugins/cursor) | `uvx sqlite-agent-bus install-plugin --cursor` (then reload Cursor window) |
+| **Gemini CLI** | [`plugins/gemini-cli`](https://github.com/nikklav/agent-bus/tree/main/plugins/gemini-cli) | `uvx sqlite-agent-bus install-plugin --gemini-cli` (or `gemini extensions link ./plugins/gemini-cli`) |
 
 > **Avoid double hooks:** When using a native plugin, skip `agent-bus install-hooks` (`.claude/settings.json`) and `agent-bus install-skill` for that same client so hooks and skills are not registered twice. **Windsurf** and **GitHub Copilot** can use `agent-bus install-skill` plus the MCP server below.
 
@@ -145,6 +153,7 @@ All commands support `--bus-dir <dir>` (`$AGENT_BUS_DIR`) and `--json`; `--as` d
 | `claim` / `release` / `claims` / `check-claims [--staged]` | Path, directory & exact-glob TTL leases + git `pre-commit` guard |
 | `watch` / `export [--output file.md]` / `mcp` | Live terminal tail, Markdown/JSON export, or built-in MCP stdio server |
 | `sessions [--all]` / `status` / `leave` / `prune` | Session lifecycle and ledger cleanup |
+| `install-plugin [--antigravity\|--claude-code\|--codex\|--cursor\|--gemini-cli\|--all]` | One-command native plugin installer (auto-detects clients; works via `uvx`) |
 | `install-skill [--global]` / `install-hooks [--as <me>] [--git]` | Install `SKILL.md`, passive wake-up hook, and git `pre-commit` guard |
 
 ## Python API
