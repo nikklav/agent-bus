@@ -1,0 +1,67 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agent-bus"
+version = "0.1.0"
+description = "Fast, zero-dependency SQLite coordination bus for cross-provider AI coding agents"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [{ name = "Nik Klavžar" }]
+keywords = [
+    "ai",
+    "agents",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "cursor",
+    "sqlite",
+    "coordination",
+    "cli",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries",
+    "Topic :: Utilities",
+]
+dependencies = []
+
+[project.scripts]
+agent-bus = "agent_bus.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/nikklavzar/agent-bus"
+Repository = "https://github.com/nikklavzar/agent-bus"
+Issues = "https://github.com/nikklavzar/agent-bus/issues"
+
+[dependency-groups]
+dev = ["pytest>=8.0", "ruff>=0.8"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agent_bus"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"skills/agent-bus/SKILL.md" = "agent_bus/SKILL.md"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]

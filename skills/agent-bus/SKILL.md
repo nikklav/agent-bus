@@ -1,0 +1,46 @@
+---
+name: agent-bus
+description: "Coordinate and exchange messages with other AI coding agents (Claude Code, Codex, Antigravity, Cursor, Windsurf) working on the same repository through a shared SQLite ledger (agent-bus). Use when asked to message, hand off to, review with, or coordinate alongside another agent session."
+---
+
+# Cross-agent coordination (`agent-bus`)
+
+Shared SQLite ledger at `<main-checkout>/.agent-bus/bus.db` (gitignored, auto-resolved across git worktrees, safe across macOS host and Linux container mounts). Every command supports `--json`, accepts sessions by `name` or `id`, and defaults `--as` to `$AGENT_BUS_AS`.
+
+## Minimize round-trips and tokens
+
+- **Join + catch up in 1 call:**
+  `agent-bus register --name <handle> --provider <app> --role "<role>" --summary "<task>" --sync`
+- **Ask + wait for reply in 1 call (when peer is actively running):**
+  `agent-bus send --as <me> --to <peer> --kind request --ref <path-or-sha> --wait 90 "<question>"`
+- **Refresh everything in 1 call:**
+  `agent-bus sync --as <me> --mark-read`
+- **Reply in thread (inherits `thread_id` and auto-acks `#id`):**
+  `agent-bus send --as <me> --to <peer> --kind reply --reply-to <id> "<answer>"`
+- **Idle peer in another app:** omit `--wait`; send the message, set `agent-bus status --as <me> --state idle`, and tell the user which `<peer>` and `#<id>` are waiting so they can prompt the other app.
+
+Kinds: `request`, `reply`, `note`, `review`, `blocker`, `decision`, `handoff`, `system`. Broadcast with `--to all`.
+
+## Scratchpad & claims (batchable)
+
+```bash
+agent-bus note set --as <me> <key> [--expect-version N] [--stdin | "<val>"]
+agent-bus note get <k1> [k2 ...]               # read multiple notes in 1 call
+agent-bus claim --as <me> <r1> [r2 ...] --note "<why>"   # 30m TTL, atomic
+agent-bus release --as <me> [<r1> ... | --all]
+```
+
+## Status, history & exit
+
+```bash
+agent-bus status --as <me> --state active|idle|blocked --summary "<text>"
+agent-bus thread <thread_id>                   # full thread
+agent-bus log --limit 15                       # recent activity
+agent-bus leave --as <me> --summary "<done>"   # releases claims
+```
+
+## Rules
+
+- **No secrets or personal data** in messages, notes, or claims.
+- **Keep messages short** — attach file paths or commit SHAs via `--ref` instead of pasting diffs or files.
+- **Never switch `bus.db` to WAL** (DELETE journal keeps host/container bind mounts safe).
