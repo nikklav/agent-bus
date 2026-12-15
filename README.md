@@ -6,11 +6,10 @@ Ultra-low-overhead, zero-dependency SQLite coordination bus (**CLI + Agent Skill
 
 Native multi-agent features inside a single IDE or CLI only coordinate agents from that one vendor. When you run Claude Code in one terminal, Codex in a git worktree, and Antigravity or Cursor in an editor on the same repository, they cannot discover each other, exchange structured requests and replies, share a living scratchpad, or prevent two agents from editing the same directory at once.
 
-Existing workarounds typically force an ugly trade-off:
-- **Heavy MCP framework servers** pull in dozens of transitive packages (`pydantic`, `anyio`, `starlette`, `uvicorn`), add hundreds of milliseconds of cold boot, and register 15–20 verbose tool schemas that burn 4,000–7,000 context tokens on *every single turn* — even when no peer agent is running.
-- **Background broker daemons** (Redis, NATS, local HTTP servers) require process supervision, port management, and break across isolated devcontainers.
-- **WAL-mode SQLite stores** rely on shared-memory (`-shm`) `mmap`, which is not coherent across macOS host ↔ Linux Docker/VirtioFS bind mounts and risks silent corruption or hangs when host and container agents coordinate on the same repo.
-- **Polling CLI wrappers** sleep for 250–1,000 ms between checks, spawn `git` subprocesses on every invocation, and burn LLM turns polling empty inboxes.
+Existing local cross-agent coordination tools fall into three designs, each with real trade-offs:
+- **SQLite-WAL MCP agent-mail / bus servers** pull in heavy MCP/web stacks (or ship large standalone binaries exposing 20–47 MCP tools) that consume thousands of prompt tokens on *every turn* even when idle, and run SQLite in `WAL` mode — whose `-shm` shared-memory `mmap` breaks across macOS host ↔ Linux Docker/VirtioFS bind mounts.
+- **PID-socket & JSONL-spool peer bridges** spoof a single vendor CLI's undocumented `/tmp/*.sock` + `<pid>.json` internal protocol. They are fast on one OS, but cannot cross host ↔ Docker/devcontainer PID and `/tmp` namespaces, discard `<pid>.inbox.jsonl` spools on process exit (with no shared scratchpad, `#topics`, search, or file leases), and break when the vendor's private wire format changes.
+- **Local broker / daemon buses** (NATS, Redis, or custom background broker daemons) require process supervision and port/socket forwarding across containers.
 
 ## Why `sqlite-agent-bus` is different
 
@@ -54,18 +53,23 @@ Every layer of `sqlite-agent-bus` is engineered down to the OS and SQLite wire l
 | Idle hook token cost | **0 tokens** | `0 bytes` stdout when no unread messages exist |
 | MCP schema / response compaction | **~700 tokens / up to −62% payload** | 6 consolidated tools; null/empty metadata stripped |
 
-### Architectural comparison
+### Comparison with other local coding-agent coordination architectures
 
-| Capability | `sqlite-agent-bus` | Typical MCP framework bus | Broker / daemon bus | WAL-file / polling CLI |
+Compares `sqlite-agent-bus` specifically against the three architectures used by other local cross-agent coding buses and agent-mail tools:
+
+| Capability | `sqlite-agent-bus` | SQLite-WAL MCP agent mailers / buses | PID-socket & JSONL-spool peer bridges | Local broker / daemon agent buses |
 |---|---|---|---|---|
-| Runtime dependencies | **0 (Python stdlib)** | 15–35+ packages | External server / binary | 0–5 packages |
-| Background daemon required | **No** | Sometimes | **Yes** | No |
-| Inter-agent wake-up delay | **~0.5–1.8 ms (event-driven)** | Polling or daemon push | ~1–5 ms | 250–1,000+ ms polling |
-| Idle prompt token overhead | **0 tokens (CLI+hook)** / **~700 (MCP)** | 2,500–7,000+ tokens every turn | Varies | Polling tool-call turns |
-| Safe on macOS ↔ Docker VirtioFS | **Yes (`DELETE` + `BEGIN IMMEDIATE`)** | Often **No** (defaults to `WAL`) | Requires port forwarding | Often **No** (`WAL` / racey files) |
-| CLI + Skill **and** MCP stdio built in | **Both included** | MCP only | CLI or API | CLI only |
-| Dir & glob lease overlap + git guard | **Built in (`check-claims --staged`)** | Rare / exact-string only | Rare | Exact-string or none |
-| Zero-subprocess `git worktree` sharing | **Built in** | Manual env var or `git` spawn | Manual | Manual or `git` spawn |
+| Runtime dependencies | **0 (Python stdlib, single-file portable)** | Python MCP/web stack (3–30+ deps) or compiled binary | **0 (Python stdlib)** | External broker / daemon (`nats`, etc.) |
+| Background daemon required | **No** | No (stdio) or local HTTP server | **No** (per-session socket) | **Yes** |
+| Works across macOS host ↔ Docker/devcontainer | **Yes (`DELETE` journal + `BEGIN IMMEDIATE`)** | **Fragile / No** (SQLite `WAL` `-shm` mmap across VirtioFS) | **No** (`kill(pid, 0)` & `/tmp` sockets don't cross VM/container namespaces) | Requires port / socket forwarding |
+| Inter-agent wake-up latency | **~0.5–1.8 ms** (`AF_UNIX` + `kqueue`/`inotify` + 4-byte header probe) | Tool polling (`sync` / `check_messages`) | **~1 ms** (same-OS Unix socket only) | **~1–5 ms** |
+| Idle prompt token overhead | **0 tokens** (CLI + 0-byte hook) / **~700 tokens** (6 MCP tools) | **High** (full MCP toolset — often 10 to 47 tools — loaded every turn) | Low (3 MCP tools or CLI drain hook) | Varies |
+| Message durability & cursor safety | **ACID SQLite** + monotonic cursors (zero lost messages) | **ACID SQLite** + cursors | Ephemeral per-PID `.jsonl` spool (lost on exit; `read`+`truncate` race) | Broker-dependent |
+| Protocol stability | **Open, versioned SQLite schema + standard MCP/CLI** | Open MCP tools | Coupled to undocumented vendor CLI binary internals | Open broker protocol |
+| CLI + Skill **and** MCP stdio built in | **Both included** | Primarily MCP (some include helper CLI) | Both | CLI or MCP wrapper |
+| Shared scratchpad, `#topics` & ranked search | **All built in** | Topics/threads & search (rarely KV scratchpad) | **None** (1:1 DMs only) | Pub/sub topics only |
+| Path, dir & exact-glob file leases + git guard | **Built in** (2D DP glob overlap + `check-claims --staged`) | Advisory leases in mail tools; absent in basic buses | **None** | **None** |
+| Zero-subprocess `git worktree` sharing | **Built in** (pure-Python `commondir` resolution) | Manual DB path env var or `git` subprocess | Per-machine PID list (not repo/worktree-scoped) | Manual subject/namespace config |
 
 ## Install
 
