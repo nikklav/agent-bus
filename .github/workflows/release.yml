@@ -16,7 +16,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@v5
         with:
-          python-version: "3.13"
+          python-version: "3.14"
           enable-cache: false
 
       # A release that fails its own test suite should never reach PyPI.
