@@ -1,0 +1,299 @@
+"""Tests for the read-only live map server (``agent-bus live``)."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from agent_bus import AgentBus, live
+
+
+@pytest.fixture
+def bus_dir(tmp_path):
+    return str(tmp_path / "project" / ".agent-bus")
+
+
+@pytest.fixture
+def server(bus_dir):
+    srv = live.make_server(bus_dir, 0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield srv
+    srv.shutdown()
+    srv.server_close()
+
+
+class Tab:
+    """A minimal EventSource."""
+
+    def __init__(self, server) -> None:
+        self.conn = http.client.HTTPConnection(*server.server_address, timeout=10)
+        self.conn.request("GET", "/events")
+        self.response = self.conn.getresponse()
+        assert self.response.status == 200
+
+    def next(self) -> tuple[str, dict]:
+        name = ""
+        while True:
+            line = self.response.readline().decode().rstrip("\n")
+            if line.startswith("event: "):
+                name = line[7:]
+            elif line.startswith("data: "):
+                return name, json.loads(line[6:])
+
+    def until(self, key: str) -> dict:
+        """Skip to the next incremental event that carries ``key``."""
+        while True:
+            name, data = self.next()
+            if name == "changes" and key in data:
+                return data
+
+    def close(self) -> None:
+        self.response.close()
+        self.conn.close()
+
+
+@pytest.fixture
+def open_tab(server):
+    tabs = []
+
+    def _open() -> Tab:
+        tabs.append(Tab(server))
+        return tabs[-1]
+
+    yield _open
+    for tab in tabs:
+        tab.close()
+
+
+def get(server, path: str, **headers: str) -> tuple[int, dict | str]:
+    conn = http.client.HTTPConnection(*server.server_address, timeout=10)
+    conn.request(
+        "GET", path, headers={k.replace("_", "-"): v for k, v in headers.items()}
+    )
+    response = conn.getresponse()
+    body = response.read().decode()
+    conn.close()
+    is_json = response.headers["Content-Type"].startswith("application/json")
+    return response.status, json.loads(body) if is_json else body
+
+
+def test_stream_starts_with_history_then_sends_only_changes(bus_dir, open_tab):
+    bus = AgentBus(bus_dir)
+    bus.register(name="api", provider="claude-code", topics=["tasks"])
+    bus.register(name="ui", provider="codex")
+    first = bus.send(from_ref="api", to_ref="ui", kind="request", body="ready?")
+
+    tab = open_tab()
+    name, snapshot = tab.next()
+    assert name == "snapshot"
+    assert snapshot["project"] == "project"
+    assert {a["name"]: a["topics"] for a in snapshot["agents"]} == {
+        "api": ["tasks"],
+        "ui": [],
+    }
+    assert [m["id"] for m in snapshot["messages"]] == [first["id"]]
+
+    reply = bus.send(from_ref="ui", to_ref="api", reply_to=first["id"], body="yes")
+    assert [m["id"] for m in tab.until("messages")["messages"]] == [reply["id"]]
+    # Replying acknowledges the parent, which only updates an old row.
+    assert tab.until("acked")["acked"] == [first["id"]]
+
+    bus.claim(session_ref="api", resource="src/")
+    assert [c["resource"] for c in tab.until("claims")["claims"]] == ["src/"]
+    bus.leave(session_ref="api")
+    left = tab.until("claims")
+    assert left["claims"] == []
+    assert [(a["name"], a["status"]) for a in left["agents"]] == [("api", "done")]
+
+
+def test_new_agent_arrives_no_later_than_its_first_message(bus_dir, open_tab):
+    bus = AgentBus(bus_dir)
+    bus.register(name="old", provider="codex")
+    tab = open_tab()
+    tab.next()
+    # Two quick changes: the second lands inside the roster's re-read interval.
+    for name in ("new-a", "new-b"):
+        bus.register(name=name, provider="codex")
+        bus.send(from_ref=name, to_ref="all", body="hello")
+    known, seen = {"old"}, 0
+    names = {s["id"]: s["name"] for s in bus.list_sessions()}
+    while seen < 2:
+        _, data = tab.next()
+        known |= {a["name"] for a in data.get("agents", [])}
+        for message in data.get("messages", []):
+            assert names[message["from_session"]] in known
+            seen += 1
+
+
+def test_burst_larger_than_a_batch_arrives_complete_and_in_order(
+    bus_dir, open_tab, monkeypatch
+):
+    monkeypatch.setattr(live, "_BATCH", 7)
+    bus = AgentBus(bus_dir)
+    bus.register(name="a", provider="codex")
+    bus.send(from_ref="a", to_ref="all", body="first")
+    tabs = [open_tab(), open_tab()]
+    for tab in tabs:
+        tab.next()
+    sent = [bus.send(from_ref="a", to_ref="all", body=str(i))["id"] for i in range(30)]
+    for tab in tabs:
+        got: list[int] = []
+        while len(got) < len(sent):
+            got += [m["id"] for m in tab.until("messages")["messages"]]
+        assert got == sent
+
+
+def test_viewer_writes_nothing_and_creates_nothing(bus_dir, server, open_tab):
+    tab = open_tab()
+    assert tab.next()[1]["state"] == "missing"
+    assert not Path(bus_dir).exists()
+
+    # The same tab picks the bus up once an agent creates it.
+    bus = AgentBus(bus_dir)
+    bus.register(name="api", provider="claude-code")
+    bus.register(name="ui", provider="codex")
+    msg = bus.send(from_ref="api", to_ref="ui", body="hi")
+    while True:
+        name, data = tab.next()
+        if name == "snapshot" and data["state"] == "ready":
+            break
+    bus.close()
+    time.sleep(0.3)
+    before = Path(bus_dir, "bus.db").read_bytes()
+    open_tab().next()
+    assert get(server, f"/api/message?id={msg['id']}")[0] == 200
+    assert Path(bus_dir, "bus.db").read_bytes() == before
+    assert [p.name for p in Path(bus_dir).iterdir()] == ["bus.db"]
+    unread = AgentBus(bus_dir).inbox(session_ref="ui", unread_only=True)
+    assert [m["id"] for m in unread] == [msg["id"]]
+
+
+def test_replaced_bus_sends_a_fresh_snapshot(bus_dir, open_tab):
+    with AgentBus(bus_dir) as bus:
+        bus.register(name="before", provider="codex")
+    tab = open_tab()
+    old = tab.next()[1]
+    db = Path(bus_dir, "bus.db")
+    db.rename(db.with_suffix(".old"))
+    with AgentBus(bus_dir) as bus:
+        bus.register(name="after", provider="codex")
+    while True:
+        name, data = tab.next()
+        if name == "snapshot" and data["agents"]:
+            break
+    assert [a["name"] for a in data["agents"]] == ["after"]
+    assert data["bus"] != old["bus"]
+
+
+def test_locked_bus_delays_an_update_without_losing_it(bus_dir, open_tab):
+    bus = AgentBus(bus_dir)
+    bus.register(name="a", provider="codex")
+    tab = open_tab()
+    tab.next()
+    sent = bus.send(from_ref="a", to_ref="all", body="x")
+    blocker = sqlite3.connect(bus.db_path, isolation_level=None, timeout=10)
+    blocker.execute("BEGIN EXCLUSIVE")
+    time.sleep(0.6)
+    blocker.execute("ROLLBACK")
+    blocker.close()
+    assert [m["id"] for m in tab.until("messages")["messages"]] == [sent["id"]]
+
+
+def test_v1_bus_is_reported_and_left_unmigrated(bus_dir, open_tab):
+    Path(bus_dir).mkdir(parents=True)
+    conn = sqlite3.connect(Path(bus_dir, "bus.db"))
+    conn.execute(
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY, thread_id TEXT, reply_to INTEGER, "
+        "from_session TEXT, to_session TEXT, kind TEXT, subject TEXT, body TEXT, "
+        "refs_json TEXT, created_at TEXT, acked_at TEXT)"
+    )
+    conn.commit()
+    conn.close()
+    assert open_tab().next()[1]["state"] == "outdated"
+
+
+def test_message_detail_has_full_body_and_thread_and_pages_history(bus_dir, server):
+    bus = AgentBus(bus_dir)
+    bus.register(name="a", provider="codex")
+    body = "long " * 500
+    root = bus.send(from_ref="a", to_ref="all", body=body, refs=["src/x.py"])
+    other = bus.send(from_ref="a", to_ref="all", body="unrelated")
+    reply = bus.send(from_ref="a", to_ref="all", reply_to=root["id"], body="ok")
+
+    status, data = get(server, f"/api/message?id={root['id']}")
+    assert status == 200
+    assert data["message"]["body"] == body
+    assert data["message"]["refs"] == ["src/x.py"]
+    assert [m["id"] for m in data["thread"]] == [root["id"], reply["id"]]
+
+    status, data = get(server, f"/api/older?id={reply['id']}")
+    assert [m["id"] for m in data["messages"]] == [root["id"], other["id"]]
+    assert data["more"] is False
+
+    assert get(server, "/api/message?id=999")[0] == 404
+    for bad in ("", "?id=x", "?id=-1", f"?id={2**64}"):
+        assert get(server, f"/api/message{bad}")[0] == 400
+
+
+def test_foreign_hosts_and_cross_site_requests_are_refused(bus_dir, server):
+    port = server.server_address[1]
+    assert server.server_address[0] == "127.0.0.1"
+    assert get(server, "/", Host=f"localhost:{port}")[0] == 200
+    for host in (f"evil.example:{port}", "127.0.0.1", ""):
+        assert get(server, "/events", Host=host)[0] == 403
+        assert get(server, "/", Host=host)[0] == 403
+    for path in ("/events", "/api/older?id=1"):
+        assert get(server, path, Sec_Fetch_Site="cross-site")[0] == 403
+    assert get(server, "/../live.py")[0] == 404
+
+
+def test_busy_port_falls_back_only_when_none_was_chosen(bus_dir, server, monkeypatch):
+    taken = server.server_address[1]
+    monkeypatch.setattr(live, "DEFAULT_PORT", taken)
+    other = live.make_server(bus_dir)
+    assert other.server_address[1] != taken
+    other.server_close()
+    with pytest.raises(RuntimeError, match=f"port {taken}"):
+        live.make_server(bus_dir, taken)
+
+
+def test_cli_serves_the_page_and_other_commands_never_load_it(tmp_path):
+    base = [sys.executable, "-m", "agent_bus", "--bus-dir", str(tmp_path / "b")]
+    proc = subprocess.Popen(
+        [*base, "--json", "live", "--no-open", "--port", "0"],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        url = json.loads(proc.stdout.readline())["url"]
+        conn = http.client.HTTPConnection(url.split("/")[2], timeout=10)
+        for path in ("/", "/app.js", "/map.js", "/model.js", "/style.css"):
+            conn.request("GET", path)
+            response = conn.getresponse()
+            assert response.status == 200
+            assert response.read()
+            assert "default-src 'none'" in response.headers["Content-Security-Policy"]
+    finally:
+        proc.terminate()
+        proc.wait()
+
+    code = (
+        "import sys; from agent_bus.cli import main; main(['--bus-dir', sys.argv[1], "
+        "'register', '--name', 'a', '--provider', 'codex']); "
+        "print('agent_bus.live' in sys.modules, 'http.server' in sys.modules)"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path / "b")],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert out.splitlines()[-1] == "False False"
