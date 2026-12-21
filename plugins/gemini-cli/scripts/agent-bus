@@ -4086,6 +4086,14 @@ def build_parser():
     wc.add_argument("--limit", type=int, default=10)
     wc.add_argument("--once", action="store_true")
 
+    lv_ui = sub.add_parser("live", help="Open a read-only live map in the browser")
+    lv_ui.add_argument(
+        "--port", type=int, help="Port on 127.0.0.1 (default: 8377 or the next free)"
+    )
+    lv_ui.add_argument(
+        "--no-open", action="store_true", help="Print the URL without opening it"
+    )
+
     ex = sub.add_parser("export", help="Export sessions, notes, claims, and messages")
     ex.add_argument("--thread", default=None)
     ex.add_argument("--topic", default=None)
@@ -4341,6 +4349,10 @@ _CMD_SPECS: dict[str, tuple[dict[str, tuple[str, str]], dict[str, object]]] = {
             "--once": ("once", "bool"),
         },
         {"topic": None, "interval": 0.5, "limit": 10, "once": False},
+    ),
+    "live": (
+        {"--port": ("port", "int"), "--no-open": ("no_open", "bool")},
+        {"port": None, "no_open": False},
     ),
     "export": (
         {
@@ -4788,6 +4800,22 @@ def main(argv: list[str] | None = None) -> int:
                         print(f"  updated marketplace: {item['marketplace']}")
                     if item.get("note"):
                         print(f"  note: {item['note']}")
+            return 0
+
+        if args.cmd == "live":
+            try:
+                from agent_bus.live import serve_live
+            except ImportError:
+                raise RuntimeError(
+                    "the live map is not bundled in standalone cli.py; "
+                    "run 'uvx sqlite-agent-bus live' instead"
+                ) from None
+            serve_live(
+                resolve_bus_dir(args.bus_dir),
+                port=args.port,
+                open_browser=not args.no_open,
+                as_json=args.json,
+            )
             return 0
 
         # Zero-DB fast exit for check-claims (e.g. git pre-commit in repos without an active bus).

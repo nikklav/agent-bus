@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>agent-bus live</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='4' y='8' width='24' height='16' rx='8' fill='none' stroke='%230A6ED1' stroke-width='5'/%3E%3Ccircle cx='16' cy='8' r='5' fill='%23fff' stroke='%2313243A' stroke-width='3'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<header>
+  <h1 id="project">agent-bus</h1>
+  <p id="summary"></p>
+  <p id="status" role="status"></p>
+  <button id="replay" type="button" disabled>Replay history</button>
+</header>
+<main>
+  <section id="map" aria-label="Live map of agents and messages">
+    <canvas id="map-base" aria-hidden="true"></canvas>
+    <canvas id="map-traffic" aria-hidden="true"></canvas>
+    <div id="notice" hidden></div>
+    <div id="tooltip" hidden></div>
+  </section>
+  <aside aria-label="Details">
+    <nav role="tablist">
+      <button role="tab" type="button" data-tab="messages" aria-selected="true">Messages</button>
+      <button role="tab" type="button" data-tab="agents" aria-selected="false">Agents</button>
+      <button role="tab" type="button" data-tab="claims" aria-selected="false">Claims</button>
+    </nav>
+    <input id="search" type="search" placeholder="Filter messages" aria-label="Filter messages" autocomplete="off" spellcheck="false">
+    <section id="focus" hidden></section>
+    <div id="list-wrap">
+      <div id="list" role="listbox" tabindex="0" aria-label="Messages"></div>
+      <button id="newer" type="button" hidden></button>
+      <p id="list-empty" hidden></p>
+    </div>
+    <section id="detail" aria-label="Message" hidden></section>
+  </aside>
+</main>
+<footer>
+  <div id="kinds" role="group" aria-label="Message kinds to show"></div>
+  <ul id="states" aria-label="Stop symbols">
+    <li><i class="stop active"></i>active</li>
+    <li><i class="stop idle"></i>idle</li>
+    <li><i class="stop blocked"></i>blocked</li>
+    <li><i class="stop past"></i>left or silent 2 h</li>
+    <li><i class="claim"></i>holds claims</li>
+  </ul>
+</footer>
+</body>
+</html>

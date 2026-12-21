@@ -1,0 +1,139 @@
+// In-memory view of the bus: agents, claims, and a bounded window of messages.
+
+export const KINDS = {
+  request: "Q", reply: "A", review: "V", blocker: "B",
+  decision: "D", handoff: "H", note: "N", system: "S",
+};
+export const MAX_MESSAGES = 5000;
+const SNAPSHOT_SIZE = 500;
+const PAST_AFTER_MS = 2 * 3600 * 1000;
+
+export class Model {
+  constructor() {
+    this.bus = null;
+    this.reset();
+  }
+
+  reset() {
+    this.state = "connecting";
+    this.project = "";
+    this.agents = new Map();
+    this.claims = [];
+    this.messages = []; // oldest first
+    this.hasOlder = false;
+  }
+
+  /** Load a full snapshot. Older messages already loaded for the same bus stay. */
+  load(snapshot) {
+    const known = this.bus === snapshot.bus ? this.messages : [];
+    this.bus = snapshot.bus;
+    this.state = snapshot.state;
+    this.project = snapshot.project;
+    this.agents = new Map();
+    snapshot.agents.forEach((agent) => this.#putAgent(agent));
+    this.#setClaims(snapshot.claims);
+    const fresh = snapshot.messages;
+    const joins = known.length && fresh.length && known.at(-1).id >= fresh[0].id - 1;
+    if (joins) {
+      const kept = known.filter((m) => m.id < fresh[0].id);
+      this.messages = kept.concat(fresh);
+    } else {
+      this.messages = fresh;
+      this.hasOlder = fresh.length === SNAPSHOT_SIZE;
+    }
+    this.messages.forEach(prepare);
+  }
+
+  /** Apply one incremental event; returns the messages it added. */
+  apply(changes) {
+    changes.agents?.forEach((agent) => this.#putAgent(agent));
+    changes.seen?.forEach(([id, at]) => {
+      const agent = this.agents.get(id);
+      if (agent) agent.seenAt = Date.parse(at);
+    });
+    changes.removed?.forEach((id) => this.agents.delete(id));
+    if (changes.claims) this.#setClaims(changes.claims);
+    if (changes.acked) {
+      const acked = new Set(changes.acked);
+      const first = Math.min(...changes.acked);
+      for (let i = this.messages.length - 1; i >= 0 && this.messages[i].id >= first; i--) {
+        if (acked.has(this.messages[i].id)) this.messages[i].acked = 1;
+      }
+    }
+    const added = changes.messages ?? [];
+    for (const message of added) {
+      prepare(message);
+      this.messages.push(message);
+      const sender = this.agents.get(message.from_session);
+      if (sender) sender.seenAt = Math.max(sender.seenAt, message.at);
+    }
+    // Trim in chunks so a sustained burst does not shift the array every batch.
+    if (this.messages.length > MAX_MESSAGES * 1.1) {
+      this.messages = this.messages.slice(-MAX_MESSAGES);
+      this.hasOlder = true;
+    }
+    return added;
+  }
+
+  addOlder({ messages, more }) {
+    messages.forEach(prepare);
+    const first = this.messages[0]?.id ?? Infinity;
+    this.messages = messages.filter((m) => m.id < first).concat(this.messages);
+    this.hasOlder = more;
+  }
+
+  #putAgent(agent) {
+    agent.seenAt = Date.parse(agent.heartbeat_at) || 0;
+    agent.holds = this.agents.get(agent.id)?.holds ?? 0;
+    this.agents.set(agent.id, agent);
+  }
+
+  #setClaims(claims) {
+    claims.forEach((claim) => { claim.expiresAt = Date.parse(claim.expires_at); });
+    this.claims = claims;
+    this.countClaims();
+  }
+
+  liveClaims(now = Date.now()) {
+    return this.claims.filter((claim) => claim.expiresAt > now);
+  }
+
+  /** Leases expire by the clock, without any change to the ledger. */
+  countClaims() {
+    for (const agent of this.agents.values()) agent.holds = 0;
+    for (const claim of this.liveClaims()) {
+      const agent = this.agents.get(claim.session_id);
+      if (agent) agent.holds += 1;
+    }
+  }
+
+  isPast(agent, now = Date.now()) {
+    return agent.status === "done" || now - agent.seenAt > PAST_AFTER_MS;
+  }
+
+  nameOf(id) {
+    return this.agents.get(id)?.name ?? id;
+  }
+
+  targetOf(message) {
+    if (message.topic) return `#${message.topic}`;
+    return message.to_session ? this.nameOf(message.to_session) : "all";
+  }
+
+  /** Messages in the last minute, in words; "+" when older ones are not loaded. */
+  perMinute(now = Date.now()) {
+    let count = 0;
+    for (let i = this.messages.length - 1; i >= 0; i--) {
+      if (now - this.messages[i].at > 60_000) return words(count, "");
+      count += 1;
+    }
+    return words(count, this.hasOlder ? "+" : "");
+  }
+}
+
+const words = (count, more) => `${count}${more} message${count === 1 && !more ? "" : "s"}`;
+
+function prepare(message) {
+  message.at ??= Date.parse(message.created_at);
+  if (!(message.kind in KINDS)) message.kind = "note";
+}
