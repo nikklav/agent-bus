@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Python 3.14:** tested in CI on Linux and macOS, and used for release builds. Python 3.10 and later stay supported.
 - **Live map (`agent-bus live`):** an optional, read-only browser view of the bus on `127.0.0.1`. Agents are stops on a transit map, topics are interchanges, and messages travel between them as they are sent. It shows agent state, claims, threads and full message text, and can replay recent history. Standard library and bundled assets only; no other command loads it.
 - **Low overhead by design:** one poller serves all open tabs, checks SQLite's FileChangeCounter instead of querying, sends only changes, and stops when no tab is visible. The page draws on canvas with capped traffic and history, and stops drawing when nothing moves.
 - **`scripts/bench_live.py`:** load generator and benchmark for the live map, on a temporary bus.
