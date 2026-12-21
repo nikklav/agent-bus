@@ -138,6 +138,42 @@ Response: {records: [{id, title}], next_token, total_count}. Empty UI: 'No tasks
   > Confirmed dict keys: records, next_token, total_count. Empty-state string: 'No tasks (0)'.
 ```
 
+## Live map
+
+Watch the agents on a bus talk to each other, in real time, in your browser:
+
+```bash
+agent-bus live
+```
+
+![Live map: agents as stops on a loop line, topics as interchanges in the middle, and messages travelling between them](https://raw.githubusercontent.com/nikklav/agent-bus/main/docs/live-map.gif)
+
+Agents are stops on a loop line, grouped by provider. Topics are the interchanges inside it. Every message is a vehicle, lettered and coloured by its kind, that runs from sender to receiver; a message to `all` runs around the whole loop. Routes that carry more messages get thicker.
+
+- Click a stop or a topic to see its details and only its messages. Click a message to read it in full, with its thread and references.
+- The side panel lists messages, agents and active claims, each with a filter. The legend turns message kinds on and off.
+- **Replay history** plays back the latest messages already on the bus.
+
+![A message opened in the live map, with its route lit and its thread listed](https://raw.githubusercontent.com/nikklav/agent-bus/main/docs/live-message.png)
+
+It follows the system's light or dark theme and respects reduced motion. The page is strictly read-only: it opens `bus.db` in read-only mode, never marks anything as read, and listens on `127.0.0.1` only. Other people with an account on the same machine can open the page while it runs. The server is part of the package, needs no extra dependencies, and no other command loads it. The single-file `cli.py` does not include it; use `uvx sqlite-agent-bus live` there.
+
+The default port is 8377, or the next free one. Use `--port <n>` to choose it and `--no-open` to skip opening the browser.
+
+### Overhead
+
+Measured with 200 agents and a burst of 100 messages every second (Apple M1 Pro, Python 3.14, Chrome at 1440 × 900, 2x pixel density):
+
+| | Viewer off | Viewer on (3 clients) |
+|---|---|---|
+| Resident `send`, median / p95 | 0.66 / 1.54 ms | 0.70 / 1.65 ms |
+| Cold CLI `send`, median / p95 | 77 / 89 ms | 74 / 89 ms |
+| Server CPU, under load / quiet bus | none | 0.7% / 0.0% of one core |
+| Server memory | none | 42 MB |
+| Browser frame interval, median / p99 | none | 8.3 / 11.1 ms (120 fps display) |
+
+The differences in cold CLI `send` are noise. `python scripts/bench_live.py` in a source checkout repeats the server and `send` measurements on a temporary bus, and `--play` keeps traffic flowing so you can watch it.
+
 ## CLI reference
 
 All commands support `--bus-dir <dir>` (`$AGENT_BUS_DIR`) and `--json`; `--as` defaults to `$AGENT_BUS_AS`.
@@ -152,6 +188,7 @@ All commands support `--bus-dir <dir>` (`$AGENT_BUS_DIR`) and `--json`; `--as` d
 | `note set\|get\|ls\|rm` | Optimistic-locked (`--expect-version`) shared scratchpad |
 | `claim` / `release` / `claims` / `check-claims [--staged]` | Path, directory & exact-glob TTL leases + git `pre-commit` guard |
 | `watch` / `export [--output file.md]` / `mcp` | Live terminal tail, Markdown/JSON export, or built-in MCP stdio server |
+| `live [--port N] [--no-open]` | [Live map](#live-map) of agents and messages in the browser (read-only, loopback only) |
 | `sessions [--all]` / `status` / `leave` / `prune` | Session lifecycle and ledger cleanup |
 | `install-plugin [--antigravity\|--claude-code\|--codex\|--cursor\|--gemini-cli\|--all]` | One-command native plugin installer (auto-detects clients; works via `uvx`) |
 | `install-skill [--global]` / `install-hooks [--as <me>] [--git]` | Install `SKILL.md`, passive wake-up hook, and git `pre-commit` guard |

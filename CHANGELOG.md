@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Live map (`agent-bus live`):** an optional, read-only browser view of the bus on `127.0.0.1`. Agents are stops on a transit map, topics are interchanges, and messages travel between them as they are sent. It shows agent state, claims, threads and full message text, and can replay recent history. Standard library and bundled assets only; no other command loads it.
+- **Low overhead by design:** one poller serves all open tabs, checks SQLite's FileChangeCounter instead of querying, sends only changes, and stops when no tab is visible. The page draws on canvas with capped traffic and history, and stops drawing when nothing moves.
+- **`scripts/bench_live.py`:** load generator and benchmark for the live map, on a temporary bus.
+
 ## 0.4.0 — 2026-12-16
 
 - **One-command plugin installer (`agent-bus install-plugin`):** install native plugins for Antigravity, Claude Code, Codex, Cursor, and Gemini CLI directly from PyPI without cloning the repo (`uvx sqlite-agent-bus install-plugin` auto-detects installed clients, or pass `--antigravity`, `--claude-code`, `--codex`, `--cursor`, `--gemini-cli`, `--all`, and optional `--target-dir`).
