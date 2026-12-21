@@ -315,19 +315,17 @@ def test_register_and_sync_batch_claims_notes_and_send_wait(tmp_path):
     assert [p["name"] for p in snap["peers"]] == ["claude-a"]
     assert [m["id"] for m in snap["unread"]] == [sent["id"]]
 
-    def _reply_soon():
-        time.sleep(0.1)
-        msgs = bus.inbox(session_ref="claude-a", unread_only=True, mark_read=True)
-        if msgs:
-            bus.send(
-                from_ref="claude-a",
-                to_ref="agy-b",
-                kind="reply",
-                reply_to=msgs[-1]["id"],
-                body="all good",
-            )
+    def _reply_on_arrival():
+        msgs = bus.wait_for_messages(session_ref="claude-a", timeout=30)
+        bus.send(
+            from_ref="claude-a",
+            to_ref="agy-b",
+            kind="reply",
+            reply_to=msgs[-1]["id"],
+            body="all good",
+        )
 
-    t = threading.Thread(target=_reply_soon)
+    t = threading.Thread(target=_reply_on_arrival)
     t.start()
     try:
         proc2 = subprocess.run(
