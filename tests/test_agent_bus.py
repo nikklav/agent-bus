@@ -1361,3 +1361,34 @@ def test_wait_for_a_reply_ends_even_if_a_hook_already_read_it(bus):
     bus.check(session_ref="dev", mark_read=True)
     got = bus.wait_for_messages(session_ref="dev", reply_to=ask["id"], timeout=0.2)
     assert [m["body"] for m in got] == ["done"]
+
+
+def test_sync_prints_only_what_changed_since_the_last_one(tmp_path, capsys):
+    bus_dir = str(tmp_path / "bus")
+
+    def run(*args):
+        assert bus_mod.main(["--bus-dir", bus_dir, *args]) == 0
+        return capsys.readouterr().out
+
+    run("register", "--name", "dev", "--provider", "codex", "--summary", "Login page")
+    run("claim", "--as", "dev", "src/login.py")
+    run("register", "--name", "ops", "--provider", "codex", "--summary", "Hosts")
+    first = run("register", "--name", "me", "--provider", "claude-code", "--sync")
+    assert "Login page" in first and "src/login.py" in first
+
+    # Going idle is routine; it must not repeat a peer's line.
+    run("status", "--as", "dev", "--state", "idle")
+    out = run("sync", "--as", "me", "--mark-read")
+    assert out == "unchanged: 2 peers, 1 claims (--full lists them)\n"
+
+    run("status", "--as", "dev", "--state", "blocked", "--summary", "Needs a key")
+    run("release", "--as", "dev", "--all")
+    run("leave", "--as", "ops")
+    run("send", "--as", "dev", "--to", "me", "Which key?")
+    out = run("sync", "--as", "me", "--mark-read")
+    assert "Needs a key" in out and "blocked" in out and "Which key?" in out
+    assert "peers gone: ops" in out and "claims gone: src/login.py" in out
+    # Reported once, but still there on request.
+    assert "Needs a key" not in run("sync", "--as", "me")
+    assert "Needs a key" in run("sync", "--as", "me", "--full")
+    assert "Needs a key" in run("--json", "sync", "--as", "me")

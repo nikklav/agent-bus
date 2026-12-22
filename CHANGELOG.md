@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.3 — 2026-12-22
+
+- **Shorter `sync`:** after the first one it prints unread messages and only the peers, claims and notes that changed or are gone; `--full` lists all. Peer lines leave out the session id and the standard topics. `--json` and `register --sync` stay complete.
+- **Quiet recipients:** `send` warns when the peer was last seen over 30 minutes ago (was 2 hours).
+- **Unknown handles:** the error names the sessions that are on the bus.
+
 ## 0.7.2 — 2026-12-22
 
 - **`#owner`:** a fifth standard topic for what the owner asks for. Any agent records it there, the coordinator receives it and passes it on. On an existing bus, `agent-bus topics init --as <you>` adds it.
