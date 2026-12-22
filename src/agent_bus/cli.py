@@ -70,7 +70,8 @@ Shared SQLite ledger at `<main-checkout>/.agent-bus/bus.db` (gitignored, auto-re
 ## Minimize round-trips and tokens
 
 - **Join + subscribe + catch up in 1 call:**
-  `agent-bus register --name <handle> --provider <app> --model <your-model-id> --role "<role>" --summary "<task>" [--topic <ch>] --sync`
+  `agent-bus register --name <handle> --provider <app> --model <model-and-effort> --role "<role>" --summary "<task>" [--topic <ch>] --sync`
+  Always include your specific model and thinking effort in `--model` (or pass `--effort <level>`), e.g. `gemini-4-neon-high` or `claude-opus-5-6-high`, never a bare family name like `gemini` or `claude`.
 - **Ask + wait for reply in 1 call (when peer is actively running):**
   `agent-bus send --as <me> --to <peer|#topic|all> --kind request --ref <path-or-sha> --wait 90 "<question>"`
 - **Refresh everything in 1 call:** `agent-bus sync --as <me> --mark-read` (unread messages, and what changed since your last sync; `--full` lists all, for example after your context was compacted)
@@ -1957,6 +1958,22 @@ class AgentBus:
             )
         return conn.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
 
+    @staticmethod
+    def _format_model(model: str, effort: str = "") -> str:
+        base = model.strip()
+        eff = effort.strip()
+        if not base or not eff:
+            return base
+        bl, el = base.lower(), eff.lower()
+        if (
+            bl.endswith(f"-{el}")
+            or bl.endswith(f"/{el}")
+            or bl.endswith(f" ({el})")
+            or bl.endswith(f" {el}")
+        ):
+            return base
+        return f"{base}-{eff}"
+
     def register(
         self,
         *,
@@ -1964,6 +1981,7 @@ class AgentBus:
         provider: str,
         role: str = "",
         model: str = "",
+        effort: str = "",
         summary: str = "",
         session_id: str | None = None,
         cwd: str | None = None,
@@ -1974,6 +1992,7 @@ class AgentBus:
         clean_provider = provider.strip().lower()
         if not clean_provider:
             raise ValueError("provider is required")
+        formatted_model = self._format_model(model, effort)
         now = _iso()
         resolved_cwd = cwd if cwd is not None else os.getcwd()
         resolved_branch = branch if branch is not None else _git_branch()
@@ -1984,7 +2003,7 @@ class AgentBus:
                 name=clean_name,
                 provider=clean_provider,
                 role=role,
-                model=model,
+                model=formatted_model,
                 summary=summary,
                 session_id=session_id,
                 cwd=resolved_cwd,
@@ -2005,6 +2024,7 @@ class AgentBus:
         provider: str,
         role: str = "",
         model: str = "",
+        effort: str = "",
         summary: str = "",
         session_id: str | None = None,
         cwd: str | None = None,
@@ -2020,6 +2040,7 @@ class AgentBus:
         clean_provider = provider.strip().lower()
         if not clean_provider:
             raise ValueError("provider is required")
+        formatted_model = self._format_model(model, effort)
         now_ns = _now_ns()
         now = _iso_from_ns(now_ns)
         cutoff = _iso_from_ns(now_ns - stale_minutes * 60 * 1_000_000_000)
@@ -2032,7 +2053,7 @@ class AgentBus:
                 name=clean_name,
                 provider=clean_provider,
                 role=role,
-                model=model,
+                model=formatted_model,
                 summary=summary,
                 session_id=session_id,
                 cwd=resolved_cwd,
@@ -4485,6 +4506,7 @@ def build_parser():
     reg.add_argument("--provider", required=True)
     reg.add_argument("--role", default="")
     reg.add_argument("--model", default="")
+    reg.add_argument("--effort", default="")
     reg.add_argument("--summary", default="")
     reg.add_argument("--id", dest="session_id", default=None)
     reg.add_argument("--topic", action="append", default=[])
@@ -4712,6 +4734,7 @@ _CMD_SPECS: dict[str, tuple[dict[str, tuple[str, str]], dict[str, object]]] = {
             "--provider": ("provider", "str"),
             "--role": ("role", "str"),
             "--model": ("model", "str"),
+            "--effort": ("effort", "str"),
             "--summary": ("summary", "str"),
             "--id": ("session_id", "str"),
             "--topic": ("topic", "list"),
@@ -4724,6 +4747,7 @@ _CMD_SPECS: dict[str, tuple[dict[str, tuple[str, str]], dict[str, object]]] = {
             "provider": None,
             "role": "",
             "model": "",
+            "effort": "",
             "summary": "",
             "session_id": None,
             "topic": None,
@@ -5433,6 +5457,7 @@ def main(argv: list[str] | None = None) -> int:
                         provider=args.provider,
                         role=args.role,
                         model=args.model,
+                        effort=args.effort,
                         summary=args.summary,
                         session_id=args.session_id,
                         topics=args.topic,
@@ -5449,6 +5474,7 @@ def main(argv: list[str] | None = None) -> int:
                     provider=args.provider,
                     role=args.role,
                     model=args.model,
+                    effort=args.effort,
                     summary=args.summary,
                     session_id=args.session_id,
                     topics=args.topic,

@@ -34,6 +34,18 @@ def _state_path(payload: dict) -> str | None:
     )
 
 
+def _transcript_path(payload: dict) -> str | None:
+    tp = payload.get("transcriptPath")
+    if isinstance(tp, str) and tp.strip():
+        return tp.strip()
+    art_dir = payload.get("artifactDirectoryPath")
+    if isinstance(art_dir, str) and art_dir.strip():
+        return os.path.join(
+            art_dir.strip(), ".system_generated", "logs", "transcript.jsonl"
+        )
+    return None
+
+
 def main() -> int:
     event = ""
     try:
@@ -60,10 +72,20 @@ def main() -> int:
             return _emit({})
 
         if event == "PreInvocation":
+            st_path = _state_path(payload)
+            core.record_model(
+                payload.get("model"),
+                effort=payload.get("effort") or payload.get("reasoning_effort"),
+                transcript_path=_transcript_path(payload),
+                cwd=cwd,
+                workspace_paths=workspaces,
+                st_path=st_path,
+                cli_path=cli_path,
+            )
             text = core.check_unread_text(
                 cwd=cwd,
                 workspace_paths=workspaces,
-                st_path=_state_path(payload),
+                st_path=st_path,
                 cli_path=cli_path,
             )
             if text:
@@ -93,6 +115,7 @@ def main() -> int:
             return _emit({"decision": "allow"})
 
         if event == "PostToolUse":
+            st_path = _state_path(payload)
             if not payload.get("error"):
                 tc = payload.get("toolCall")
                 args = tc.get("args") if isinstance(tc, dict) else None
@@ -101,8 +124,17 @@ def main() -> int:
                     cmd,
                     cwd=cwd,
                     workspace_paths=workspaces,
-                    st_path=_state_path(payload),
+                    st_path=st_path,
                 )
+            core.record_model(
+                payload.get("model"),
+                effort=payload.get("effort") or payload.get("reasoning_effort"),
+                transcript_path=_transcript_path(payload),
+                cwd=cwd,
+                workspace_paths=workspaces,
+                st_path=st_path,
+                cli_path=cli_path,
+            )
             return _emit({})
 
         return _emit({})

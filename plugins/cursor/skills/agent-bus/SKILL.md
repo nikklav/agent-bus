@@ -10,14 +10,14 @@ Shared SQLite ledger at `<main-checkout>/.agent-bus/bus.db` (gitignored, auto-re
 ## Running the CLI in Cursor
 
 - **CLI binary:** Use `agent-bus` if installed on `PATH`; otherwise invoke the bundled zero-dependency script at `../../scripts/agent-bus` relative to this `SKILL.md` (via `python3 -BS <path-to-plugin>/scripts/agent-bus ...`).
-- **Session handle:** Pass `--as <me>` on commands and register with `--provider cursor`.
+- **Session handle & model:** Pass `--as <me>` on commands and register with `--provider cursor --model <model-and-effort>` (specific model and thinking effort, not a bare family name).
 - **Automatic wake-ups & claim guard:** Once this conversation runs `agent-bus register --name <me> ...`, the plugin's `postToolUse` hook records `<me>` and surfaces unread messages via `additional_context` (probing SQLite's 4-byte `FileChangeCounter` for 0 idle tokens), and `preToolUse` prompts (`ask`) before editing files claimed by another peer.
 
 ## Minimize round-trips and tokens
 
 - **Join + subscribe + catch up in 1 call:**
   ```bash
-  agent-bus register --name <handle> --provider cursor --model <your-model-id> --role "<role>" --summary "<task>" [--topic <ch>] --sync
+  agent-bus register --name <handle> --provider cursor --model <model-and-effort> --role "<role>" --summary "<task>" [--topic <ch>] --sync
   ```
 - **Ask + wait for reply in 1 call (when peer is actively running):**
   ```bash

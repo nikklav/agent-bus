@@ -127,6 +127,12 @@ def main() -> int:
                 return 0
             core.record_model(
                 payload.get("model"),
+                effort=payload.get("effort") or payload.get("reasoning_effort"),
+                fallback_effort=(
+                    os.environ.get("CLAUDE_CODE_EFFORT_LEVEL")
+                    or os.environ.get("CLAUDE_EFFORT")
+                ),
+                transcript_path=payload.get("transcript_path"),
                 cwd=cwd,
                 st_path=_state_path(payload),
                 cli_path=cli_path,
