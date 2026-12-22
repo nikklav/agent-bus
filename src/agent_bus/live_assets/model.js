@@ -19,6 +19,8 @@ export class Model {
     this.project = "";
     this.agents = new Map();
     this.claims = [];
+    this.topics = new Map(); // topics with rules, by name
+    this.worktrees = [];
     this.messages = []; // oldest first
     this.hasOlder = false;
   }
@@ -32,6 +34,8 @@ export class Model {
     this.agents = new Map();
     snapshot.agents.forEach((agent) => this.#putAgent(agent));
     this.#setClaims(snapshot.claims);
+    this.#setTopics(snapshot.topics);
+    this.worktrees = snapshot.worktrees;
     const fresh = snapshot.messages;
     const joins = known.length && fresh.length && known.at(-1).id >= fresh[0].id - 1;
     if (joins) {
@@ -53,6 +57,8 @@ export class Model {
     });
     changes.removed?.forEach((id) => this.agents.delete(id));
     if (changes.claims) this.#setClaims(changes.claims);
+    if (changes.topics) this.#setTopics(changes.topics);
+    if (changes.worktrees) this.worktrees = changes.worktrees;
     if (changes.acked) {
       const acked = new Set(changes.acked);
       const first = Math.min(...changes.acked);
@@ -92,6 +98,16 @@ export class Model {
     claims.forEach((claim) => { claim.expiresAt = Date.parse(claim.expires_at); });
     this.claims = claims;
     this.countClaims();
+  }
+
+  #setTopics(topics) {
+    this.topics = new Map(topics.map((topic) => [topic.name, topic]));
+  }
+
+  openRequests() {
+    let open = 0;
+    for (const topic of this.topics.values()) open += topic.open;
+    return open;
   }
 
   liveClaims(now = Date.now()) {

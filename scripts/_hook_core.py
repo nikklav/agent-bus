@@ -725,8 +725,7 @@ def record_post_tool_actions(
 
 
 _ROLE_RULES = {
-    "coordinator": "Send it anything for peers that share no #topic with you; "
-    "message only your own cluster directly.",
+    "coordinator": "Ask it when no topic fits and you do not know whose work it is.",
     "reviewer": "Get its approval before you call work done.",
     "integrator": "Hand it finished branches; do not merge, push to the main "
     "branch, or release yourself.",

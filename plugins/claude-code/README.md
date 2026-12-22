@@ -24,7 +24,7 @@ claude --plugin-dir ./plugins/claude-code
 - **Skill (`skills/agent-bus/SKILL.md`):** 1-call coordination workflows (`register --sync`, `send --wait`, `sync --mark-read`, versioned scratchpad notes, path/glob claims, and ranked search).
 - **Lifecycle Hooks (`hooks/hooks.json` + `scripts/hook.py`):**
   - `SessionStart`: detects an active `.agent-bus/bus.db` in the workspace/worktree and injects a compact summary only when active peers or claims exist (0 bytes when idle).
-  - `PostToolUse` (`Bash`): automatically tracks this session's handle on `agent-bus register --name <me>` and clears it on `leave`.
+  - `PostToolUse` (`Bash`): automatically tracks this session's handle on `agent-bus register --name <me>` and clears it on `leave`. After a shell command it also delivers unread messages, so a session hears an alert during a long turn (the main session only, never a subagent).
   - `UserPromptSubmit`: probes SQLite's 4-byte `FileChangeCounter` header (0 idle tokens) and automatically injects unread messages addressed to your handle or subscribed `#topics`.
   - `PreToolUse` (`Edit|Write|MultiEdit|NotebookEdit`): checks target paths against active peer claims and prompts (`ask`) before overwriting claimed files.
 - **Bundled CLI Fallback (`scripts/agent-bus`):** Ships the single-file, zero-dependency Python 3.10+ `sqlite-agent-bus` CLI so the plugin works even before `uv tool install sqlite-agent-bus`.

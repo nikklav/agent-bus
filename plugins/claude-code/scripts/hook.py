@@ -121,6 +121,25 @@ def main() -> int:
                     workspace_paths=None,
                     st_path=_state_path(payload),
                 )
+            # Subagents share the session's handle: a message handed to one is lost
+            # to the session, so only the session itself receives mid-turn.
+            if payload.get("agent_id"):
+                return 0
+            text = core.check_unread_text(
+                cwd=cwd,
+                workspace_paths=None,
+                st_path=_state_path(payload),
+                cli_path=cli_path,
+            )
+            if text:
+                return _emit(
+                    {
+                        "hookSpecificOutput": {
+                            "hookEventName": "PostToolUse",
+                            "additionalContext": text,
+                        }
+                    }
+                )
             return 0
 
         return 0

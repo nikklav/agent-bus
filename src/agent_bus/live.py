@@ -26,6 +26,8 @@ from pathlib import Path
 from socketserver import TCPServer
 from urllib.parse import parse_qs, urlsplit
 
+from .cli import OPEN_KINDS, _git_worktrees, _worktree_of
+
 DEFAULT_PORT = 8377
 _PORT_ATTEMPTS = 20
 _POLL_SECONDS = 0.1
@@ -103,6 +105,8 @@ class LiveFeed:
         self._messages: list[dict] = []
         self._agents: dict[str, dict] = {}
         self._claims: list[dict] = []
+        self._topics: list[dict] = []
+        self._worktrees: list[dict] = []
 
     # -- ledger access (call with self._lock held) ---------------------------
 
@@ -176,19 +180,37 @@ class LiveFeed:
             pending[msg_id]["acked"] = 1
         return acked
 
+    def _read_topics(self) -> list[dict]:
+        """Return topics that have rules, with their number of unanswered requests."""
+        if not self._select("SELECT 1 FROM sqlite_master WHERE name = 'topics'"):
+            return []  # written by an agent-bus older than topic rules
+        kinds = ", ".join(f"'{kind}'" for kind in OPEN_KINDS)
+        return self._select(
+            f"""
+            SELECT t.name, t.purpose, t.deliver, t.post, t.max_chars,
+                   (SELECT COUNT(*) FROM messages m
+                    WHERE m.topic = t.name AND m.acked_at IS NULL
+                      AND m.kind IN ({kinds})) AS open
+            FROM topics t ORDER BY t.name
+            """
+        )
+
     def _read_roster(self) -> dict:
-        """Re-read agents and claims, returning only what differs."""
+        """Re-read agents, claims, topics and worktrees, returning only what differs."""
         agents = {
             row["id"]: row
             for row in self._select(
-                "SELECT id, name, provider, model, role, branch, status, summary, "
+                "SELECT id, name, provider, model, role, cwd, branch, status, summary, "
                 "created_at, heartbeat_at FROM sessions "
                 "ORDER BY heartbeat_at DESC LIMIT ?",
                 (_MAX_AGENTS,),
             )
         }
+        worktrees = _git_worktrees(self.bus_dir)
+        roots = [w["path"] for w in worktrees]
         for row in agents.values():
             row["topics"] = []
+            row["worktree"] = _worktree_of(roots, row.pop("cwd"))
         for sub in self._select("SELECT session_id, topic FROM subscriptions"):
             if sub["session_id"] in agents:
                 agents[sub["session_id"]]["topics"].append(sub["topic"])
@@ -197,6 +219,7 @@ class LiveFeed:
             "ORDER BY claimed_at DESC LIMIT ?",
             (_MAX_CLAIMS,),
         )
+        topics = self._read_topics()
 
         changes: dict = {}
         updated, seen = [], []
@@ -217,8 +240,14 @@ class LiveFeed:
             changes["removed"] = removed
         if claims != self._claims:
             changes["claims"] = claims
+        if topics != self._topics:
+            changes["topics"] = topics
+        if worktrees != self._worktrees:
+            changes["worktrees"] = worktrees
         self._agents = agents
         self._claims = claims
+        self._topics = topics
+        self._worktrees = worktrees
         self._roster_dirty = False
         self._roster_at = time.monotonic()
         return changes
@@ -279,6 +308,8 @@ class LiveFeed:
             "project": os.path.basename(os.path.dirname(self.bus_dir)),
             "agents": list(self._agents.values()),
             "claims": self._claims,
+            "topics": self._topics,
+            "worktrees": self._worktrees,
             "messages": self._messages,
         }
 
