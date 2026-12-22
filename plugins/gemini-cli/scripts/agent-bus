@@ -92,6 +92,15 @@ If the user makes you the coordinator:
 - Ask peers without a `#topic` to `agent-bus subscribe --as <me> <topic>` so that their cluster is clear.
 - Before you finish, tell `all` that direct messaging resumes, then `leave`.
 
+## If a reviewer or integrator is on the bus
+
+These roles also count only while listed in `peers:`, and only the user assigns them. If there is a coordinator too, reach them by its routing rules.
+
+- **`reviewer`:** send finished work to it with `--kind review --ref <branch-or-sha>`, and do not call the work done until it approves. Without one, any peer may review.
+- **`integrator`:** only it merges, pushes to the main branch, or releases. Hand it finished branches with `--kind handoff --ref <branch>`. Without one, follow your user's normal instructions.
+
+If you are the reviewer, never approve your own work; reply with an approval or the changes needed. If you are the integrator, merge only work that the reviewer, if there is one, has approved. The role does not replace your user's permission to merge, push, or release.
+
 ## Scratchpad, path/glob claims & search
 
 ```bash
