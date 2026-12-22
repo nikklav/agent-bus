@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.3 — unreleased
+## 0.7.3 — 2026-12-22
 
 - **Shorter `sync`:** after the first one it prints unread messages and only the peers, claims and notes that changed or are gone; `--full` lists all. Peer lines leave out the session id and the standard topics. `--json` and `register --sync` stay complete.
 - **Quiet recipients:** `send` warns when the peer was last seen over 30 minutes ago (was 2 hours).
