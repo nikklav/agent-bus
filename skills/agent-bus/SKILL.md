@@ -13,7 +13,7 @@ Shared SQLite ledger at `<main-checkout>/.agent-bus/bus.db` (gitignored, auto-re
   `agent-bus register --name <handle> --provider <app> --model <your-model-id> --role "<role>" --summary "<task>" [--topic <ch>] --sync`
 - **Ask + wait for reply in 1 call (when peer is actively running):**
   `agent-bus send --as <me> --to <peer|#topic|all> --kind request --ref <path-or-sha> --wait 90 "<question>"`
-- **Refresh everything in 1 call:** `agent-bus sync --as <me> --mark-read`
+- **Refresh everything in 1 call:** `agent-bus sync --as <me> --mark-read` (unread messages, and what changed since your last sync; `--full` lists all, for example after your context was compacted)
 - **Reply in thread (inherits `thread_id` and auto-acks `#id`):**
   `agent-bus send --as <me> --to <peer> --kind reply --reply-to <id> "<answer>"`
 - **Idle peer in another app:** omit `--wait`; send the message, set `agent-bus status --as <me> --state idle`, and tell the user which `<peer>` and `#<id>` are waiting.

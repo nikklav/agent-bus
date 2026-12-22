@@ -25,7 +25,7 @@ import os
 import sys
 import time
 
-__version__ = "0.7.2"
+__version__ = "0.7.3"
 
 _ASCII_LOWER_ALNUM = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
 _NAME_CHARS = _ASCII_LOWER_ALNUM | frozenset("_-")
@@ -46,6 +46,7 @@ VALID_KINDS = (
 )
 DEFAULT_CLAIM_TTL = 1800
 STALE_WARN_SECONDS = 7200
+QUIET_WARN_SECONDS = 1800
 BUSY_RETRIES = 25
 SCHEMA_VERSION = 3
 HEARTBEAT_SKIP_SECONDS = 30.0
@@ -72,7 +73,7 @@ Shared SQLite ledger at `<main-checkout>/.agent-bus/bus.db` (gitignored, auto-re
   `agent-bus register --name <handle> --provider <app> --model <your-model-id> --role "<role>" --summary "<task>" [--topic <ch>] --sync`
 - **Ask + wait for reply in 1 call (when peer is actively running):**
   `agent-bus send --as <me> --to <peer|#topic|all> --kind request --ref <path-or-sha> --wait 90 "<question>"`
-- **Refresh everything in 1 call:** `agent-bus sync --as <me> --mark-read`
+- **Refresh everything in 1 call:** `agent-bus sync --as <me> --mark-read` (unread messages, and what changed since your last sync; `--full` lists all, for example after your context was compacted)
 - **Reply in thread (inherits `thread_id` and auto-acks `#id`):**
   `agent-bus send --as <me> --to <peer> --kind reply --reply-to <id> "<answer>"`
 - **Idle peer in another app:** omit `--wait`; send the message, set `agent-bus status --as <me> --state idle`, and tell the user which `<peer>` and `#<id>` are waiting.
@@ -1805,9 +1806,16 @@ class AgentBus:
             (key, key.lower()),
         ).fetchone()
         if row is None:
-            raise KeyError(
-                f"unknown session {ref!r} — register first or check 'sessions'"
-            )
+            names = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sessions WHERE status != 'done' "
+                    "AND heartbeat_at >= ? ORDER BY heartbeat_at DESC LIMIT 15",
+                    (_iso_from_ns(_now_ns() - STALE_WARN_SECONDS * 1_000_000_000),),
+                )
+            ]
+            here = f"; on the bus: {', '.join(names)}" if names else ""
+            raise KeyError(f"unknown session {ref!r} — register first{here}")
         return row
 
     @staticmethod
@@ -2419,8 +2427,9 @@ class AgentBus:
                 else:
                     try:
                         age_s = now_s - _parse_iso_epoch(target["heartbeat_at"])
-                        if age_s > STALE_WARN_SECONDS:
-                            target_warning = f"peer {target_name!r} looks stale (last seen {_age_str(target['heartbeat_at'], now_s)} ago)"
+                        if age_s > QUIET_WARN_SECONDS:
+                            seen = _age_str(target["heartbeat_at"], now_s)
+                            target_warning = f"{target_name} was last seen {seen} ago and may not read this until its user opens it"
                     except ValueError:
                         pass
 
@@ -4296,7 +4305,39 @@ def _print_messages(
         print("  (+more unread; pass --limit)")
 
 
-def _print_sync(snap: dict, *, as_json: bool, show_ok: bool = False) -> None:
+def _swap_synced(bus_dir: str, name: str, lines: dict[str, str]) -> dict[str, str]:
+    """Remember what this session's sync showed; return what the last one did."""
+    path = os.path.join(bus_dir, f".synced-{name}")
+    import json
+
+    old: dict[str, str] = {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        if isinstance(loaded, dict):
+            old = loaded
+    except (OSError, ValueError):
+        pass
+    if lines != old:
+        tmp = f"{path}.{os.getpid()}.{_token_hex(3)}"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(_dump_json(lines))
+            os.replace(tmp, path)
+        except OSError:
+            # A stale record would hide changes, so the next sync must print all.
+            for leftover in (tmp, path):
+                try:
+                    os.unlink(leftover)
+                except OSError:
+                    pass
+    return old
+
+
+def _print_sync(
+    snap: dict, *, as_json: bool, bus_dir: str, show_ok: bool = False, full: bool = True
+) -> None:
+    """Print a snapshot; without ``full`` only what changed since the last one."""
     if as_json:
         print(_dump_json(snap))
         return
@@ -4309,39 +4350,65 @@ def _print_sync(snap: dict, *, as_json: bool, show_ok: bool = False) -> None:
         if snap.get("topic_rules"):
             print("topics:")
             _print_topics(snap["topic_rules"])
-    peers = snap["peers"]
-    claims = snap["claims"]
-    notes = snap["notes"]
     unread = snap["unread"]
-    if not (peers or claims or notes or unread):
+    now_s = time.time()
+    # Section -> name -> (text that counts as a change, printed line)
+    sections: dict[str, dict[str, tuple[str, str]]] = {
+        "peers": {},
+        "claims": {},
+        "notes": {},
+    }
+    for p in snap["peers"]:
+        own = [f"#{t}" for t in p.get("topics") or [] if t not in STANDARD_TOPICS]
+        topics = f" | {' '.join(own)}" if own else ""
+        role = f" | {p['role']}" if p.get("role") else ""
+        summary = f" — {p['summary']}" if p.get("summary") else ""
+        rest = f"{topics}{role}{summary}"
+        # A peer turns idle after every turn; only being blocked is news.
+        blocked = "blocked" if p["status"] == "blocked" else ""
+        age = _age_str(p["heartbeat_at"], now_s)
+        sections["peers"][p["name"]] = (
+            blocked + rest,
+            f"  {p['name']} ({p['provider']}) {p['status']} {age}{rest}",
+        )
+    for c in snap["claims"]:
+        note = f" — {c['note']}" if c.get("note") else ""
+        line = f"  {c['resource']} ({c['holder_name']}){note}"
+        sections["claims"][c["resource"]] = (line, line)
+    for n in snap["notes"]:
+        prev = f" — {n['preview']}" if n.get("preview") else ""
+        line = f"  {n['key']} v{n['version']} ({n['updated_by']}){prev}"
+        sections["notes"][n["key"]] = (line, line)
+
+    old = _swap_synced(
+        bus_dir,
+        me["name"],
+        {f"{s} {k}": v[0] for s, items in sections.items() for k, v in items.items()},
+    )
+    if full:
+        old = {}
+    if not (unread or old or any(sections.values())):
         if not show_ok:
             print("empty")
         return
-    now_s = time.time()
-    if peers:
-        print("peers:")
-        for p in peers:
-            topics = (
-                f" | {' '.join('#' + t for t in p['topics'])}"
-                if p.get("topics")
-                else ""
-            )
-            role = f" | {p['role']}" if p.get("role") else ""
-            summary = f" — {p['summary']}" if p.get("summary") else ""
-            print(
-                f"  {p['name']} ({p['id']}) {p['provider']} {p['status']} "
-                f"{_age_str(p['heartbeat_at'], now_s)}{topics}{role}{summary}"
-            )
-    if claims:
-        print("claims:")
-        for c in claims:
-            note = f" — {c['note']}" if c.get("note") else ""
-            print(f"  {c['resource']} ({c['holder_name']}){note}")
-    if notes:
-        print("notes:")
-        for n in notes:
-            prev = f" — {n['preview']}" if n.get("preview") else ""
-            print(f"  {n['key']} v{n['version']} ({n['updated_by']}){prev}")
+    same: list[str] = []
+    for section, items in sections.items():
+        fresh = [v[1] for k, v in items.items() if old.get(f"{section} {k}") != v[0]]
+        prefix = f"{section} "
+        gone = [
+            k[len(prefix) :]
+            for k in old
+            if k.startswith(prefix) and k[len(prefix) :] not in items
+        ]
+        if fresh:
+            print(f"{section}:")
+            print("\n".join(fresh))
+        if gone:
+            print(f"{section} gone: {', '.join(gone)}")
+        if len(items) > len(fresh):
+            same.append(f"{len(items) - len(fresh)} {section}")
+    if same:
+        print(f"unchanged: {', '.join(same)} (--full lists them)")
     if unread:
         print("unread:")
         _print_messages(
@@ -4438,9 +4505,14 @@ def build_parser():
     ls.add_argument("--all", action="store_true")
     ls.add_argument("--stale-minutes", type=int, default=120)
 
-    sy = sub.add_parser("sync", help="One-call snapshot: peers, unread, claims, notes")
+    sy = sub.add_parser(
+        "sync", help="Unread messages, and peers, claims and notes that changed"
+    )
     sy.add_argument("--as", dest="me", default=None)
     sy.add_argument("--mark-read", action="store_true")
+    sy.add_argument(
+        "--full", action="store_true", help="Also list what has not changed"
+    )
     sy.add_argument("--stale-minutes", type=int, default=120)
     sy.add_argument("--limit", type=int, default=20)
 
@@ -4676,10 +4748,17 @@ _CMD_SPECS: dict[str, tuple[dict[str, tuple[str, str]], dict[str, object]]] = {
         {
             "--as": ("me", "str"),
             "--mark-read": ("mark_read", "bool"),
+            "--full": ("full", "bool"),
             "--stale-minutes": ("stale_minutes", "int"),
             "--limit": ("limit", "int"),
         },
-        {"me": None, "mark_read": False, "stale_minutes": 120, "limit": 20},
+        {
+            "me": None,
+            "mark_read": False,
+            "full": False,
+            "stale_minutes": 120,
+            "limit": 20,
+        },
     ),
     "check": (
         {
@@ -5361,7 +5440,9 @@ def main(argv: list[str] | None = None) -> int:
                         stale_minutes=args.stale_minutes,
                         limit=args.limit,
                     )
-                    _print_sync(snap, as_json=args.json, show_ok=True)
+                    _print_sync(
+                        snap, as_json=args.json, bus_dir=bus.bus_dir, show_ok=True
+                    )
                     return 0
                 row = bus.register(
                     name=args.name,
@@ -5421,7 +5502,9 @@ def main(argv: list[str] | None = None) -> int:
                     stale_minutes=args.stale_minutes,
                     limit=args.limit,
                 )
-                _print_sync(snap, as_json=args.json)
+                _print_sync(
+                    snap, as_json=args.json, bus_dir=bus.bus_dir, full=args.full
+                )
                 return 0
 
             if args.cmd == "status":
