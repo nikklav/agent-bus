@@ -23,7 +23,7 @@ Shared SQLite ledger at `<main-checkout>/.agent-bus/bus.db` (gitignored, auto-re
   ```bash
   agent-bus send --as <me> --to <peer|#topic|all> --kind request --ref <path-or-sha> --wait 90 "<question>"
   ```
-- **Refresh peers, inbox, claims & notes in 1 call:**
+- **Refresh peers, inbox, claims & notes in 1 call** (prints what changed since your last sync; `--full` lists all, for example after your context was compacted):
   ```bash
   agent-bus sync --as <me> --mark-read
   ```
