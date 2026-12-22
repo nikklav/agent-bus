@@ -125,6 +125,12 @@ def main() -> int:
             # to the session, so only the session itself receives mid-turn.
             if payload.get("agent_id"):
                 return 0
+            core.record_model(
+                payload.get("model"),
+                cwd=cwd,
+                st_path=_state_path(payload),
+                cli_path=cli_path,
+            )
             text = core.check_unread_text(
                 cwd=cwd,
                 workspace_paths=None,

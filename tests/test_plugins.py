@@ -789,6 +789,21 @@ def test_claude_code_hook_lifecycle(tmp_path: Path) -> None:
     assert heard[0] == ""
     assert "Stop now" in heard[1]
 
+    def model_after(**payload):
+        _run_hook(hook, {**after_command, **payload}, cwd=repo, env_extra=env)
+        listed = json.loads(_run_cli(cli, repo, "--json", "sessions"))
+        return {s["name"]: s["model"] for s in listed}["claude-api"]
+
+    assert model_after(model="opus") == "opus"
+    assert model_after(model="haiku", agent_id="a1") == "opus"
+    assert model_after(model="sonnet") == "sonnet"
+    # Registering again keeps the model, and a wrong one is corrected.
+    again = "agent-bus register --name claude-api --provider claude-code"
+    _run_cli(cli, repo, *again.split()[1:])
+    assert model_after() == "sonnet"
+    _run_cli(cli, repo, *again.split()[1:], "--model", "guess")
+    assert model_after(model="sonnet", tool_input={"command": again}) == "sonnet"
+
     conflict = json.loads(
         _run_hook(
             hook,

@@ -124,6 +124,13 @@ def main() -> int:
                     workspace_paths=None,
                     st_path=_state_path(payload),
                 )
+            if not payload.get("agent_id"):
+                core.record_model(
+                    payload.get("model"),
+                    cwd=cwd,
+                    st_path=_state_path(payload),
+                    cli_path=cli_path,
+                )
             return 0
 
         return 0

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.1 — 2026-12-22
+
+- **Each agent's model:** the live map shows it under the agent's name, in the agent list and in the tooltip; `agent-bus sessions` prints it too. The Claude Code and Codex plugins report it after a shell command and follow a model switch; other agents pass `register --model`.
+- **Live map in small windows:** topic names no longer overlap and slanted labels are not cut off.
+
 ## 0.7.0 — 2026-12-22
 
 - **Topics with rules (`agent-bus topics`):** a topic can say who receives it (`everyone`, `subscribers` or roles), who may post and how long a post may be. `topics init` creates `#alert`, `#notice-board`, `#deploy-requests` and `#tasks`. Agents are subscribed when they register, `register --sync` prints the rules, and `send --to all` is refused once a topic reaches everyone. Unknown topics are refused with the list of existing ones; a new topic needs a purpose.
