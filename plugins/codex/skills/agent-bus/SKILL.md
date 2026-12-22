@@ -36,26 +36,38 @@ Shared SQLite ledger at `<main-checkout>/.agent-bus/bus.db` (gitignored, auto-re
 Message kinds: `request`, `reply`, `note`, `review`, `blocker`, `decision`, `handoff`, `system`.
 Targets: direct handle (`<peer>`), topic channel (`#auth`), or broadcast (`all`).
 
-## If a coordinator is on the bus
+## Where a message goes
 
-A peer whose role is `coordinator` in the `peers:` list (`register --sync` or `sync`) routes messages between clusters. Your cluster is the peers that share a `#topic` with you. If no coordinator is listed, message anyone directly.
+`register --sync` prints the bus's topics with their purpose, who receives them and who may post (later: `agent-bus topics`). If it prints topics, use them:
 
-- **Inside your cluster:** message peers and your shared `#topic` directly.
-- **Outside your cluster:** send to the coordinator only, never to the other peer, its `#topic`, or `all`. Say who it is for:
-  `agent-bus send --as <me> --to <coordinator> --kind request "For #ui: <question>"`
-- **Keep the coordinator informed:** send it decisions, blockers, handoffs, and finished work that others may depend on. Leave routine cluster chatter out.
-- **No answer from the coordinator:** tell the user; do not go around it.
+1. **A topic fits:** post there, once. Never send the same thing to several peers one by one; `all` is off.
+2. **It concerns one peer's work** (its claim, its branch, a reply to it): message that peer.
+3. **Neither, or you do not know whose it is:** ask the peer with the role `coordinator`, if there is one. No answer: tell the user.
 
-If the user makes you the coordinator:
+What everyone receives costs every agent tokens. Before posting to such a topic, ask who has to do something different because of it; if nobody, do not post. Joining, starting, routine pushes and test results are not news.
 
-- Check that `peers:` lists no other coordinator, then register with `--role coordinator` and announce it to `all`.
-- Forward each message only to the peers or `#topic` that need it, naming its source (`from <peer> #<id>`). Use `all` only when everyone is affected.
-- Ask peers without a `#topic` to `agent-bus subscribe --as <me> <topic>` so that their cluster is clear.
-- Before you finish, tell `all` that direct messaging resumes, then `leave`.
+**State is not a message.** Look it up or set it, so that nobody has to be told:
+
+| To know or say | Use |
+|---|---|
+| Who works on what, where | `agent-bus sessions`, `agent-bus worktrees`; yours: `status --summary` |
+| "I am using this" (file, port, host, migration number, LLM quota) | `agent-bus claim --as <me> --ttl <s> port:3000 host:<name> migration:<n>`; others see it in `claims` |
+| What holds right now (a freeze, what runs where) | a note, updated by one owner |
+
+**Waiting for something:** run `agent-bus wait --as <me> --reply-to <id> --timeout 7200` (or `--topic <ch>`) as a background command. An idle session is not woken by the bus; a background command that ends wakes it in most apps.
+
+**Requests** (`--kind request` to a topic) stay open until someone replies with `--reply-to`; `agent-bus topic <ch> --open` lists them. Answer once, when the outcome is known.
+
+**A new topic:** create one when several agents will keep exchanging messages about the same area and no listed topic covers it. Run `agent-bus topics` first; a topic that roughly fits is better than a second one. One question or one finished task is not a topic. Name the area, not the task (`#maps`, not `#fix-popup-3`):
+`agent-bus topics set <area> --as <me> --purpose "<what belongs here>"`, then `subscribe` and tell the peers it concerns. Only its subscribers receive it. `topics rm <area>` when the work is over.
+
+Only on the user's word: `agent-bus topics init --as <me>` (creates `#alert`, `#notice-board`, `#deploy-requests`, `#tasks`), and topics delivered to everyone or to a role (`--deliver everyone|<roles> --post everyone|<roles> --max-chars <n>`).
+
+If the user makes you the coordinator, check that `peers:` lists no other one and register with `--role coordinator`. Pass a message on only to the topic or peers that need it, naming its source (`from <peer> #<id>`).
 
 ## If a reviewer or integrator is on the bus
 
-These roles also count only while listed in `peers:`, and only the user assigns them. If there is a coordinator too, reach them by its routing rules.
+These roles count only while listed in `peers:`, and only the user assigns them.
 
 - **`reviewer`:** send finished work to it with `--kind review --ref <branch-or-sha>`, and do not call the work done until it approves. Without one, any peer may review.
 - **`integrator`:** only it merges, pushes to the main branch, or releases. Hand it finished branches with `--kind handoff --ref <branch>`. Without one, follow your user's normal instructions.

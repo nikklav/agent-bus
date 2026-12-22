@@ -493,8 +493,7 @@ def test_v1_schema_migrates_cleanly_to_v2(tmp_path):
 
     bus = AgentBus(bus_dir)
     bus.register(name="codex-b", provider="codex", topics=["auth"])
-    snap = bus.sync(session_ref="codex-b", mark_read=True)
-    assert [m["body"] for m in snap["unread"]] == ["hello from v1"]
+    assert [m["body"] for m in bus.recent_log()] == ["hello from v1"]
     bus.send(from_ref="claude-a", to_ref="#auth", body="migrated topic msg")
     assert len(bus.get_topic("auth")) == 1
 
@@ -1194,3 +1193,166 @@ def test_multithreaded_close_releases_worker_connections_cleanly(tmp_path):
     assert len(bus._all_conns) >= 2
     bus.close()
     assert bus._all_conns == []
+
+
+def test_topic_rules_decide_who_receives_and_who_may_post(bus):
+    bus.register(name="ops", provider="codex", role="Deployer")
+    bus.register(name="dev", provider="claude-code", role="frontend")
+    bus.topics_init(session_ref="ops")
+    bus.register(name="late", provider="cursor")
+
+    def heard(name):
+        return [
+            m["body"]
+            for m in bus.inbox(session_ref=name, unread_only=True, mark_read=True)
+        ]
+
+    bus.send(from_ref="late", to_ref="#alert", body="staging is down")
+    bus.send(from_ref="dev", to_ref="#deploy-requests", kind="request", body="ship it")
+    assert heard("ops") == ["staging is down", "ship it"]
+    assert heard("dev") == ["staging is down"]
+
+    # The queue follows the role to whoever holds it next.
+    bus.register(name="ops", provider="codex", role="")
+    bus.register(name="late", provider="cursor", role="deployer")
+    bus.send(from_ref="dev", to_ref="#deploy-requests", body="again")
+    assert heard("ops") == []
+    assert "again" in heard("late")
+
+    with pytest.raises(ValueError, match="delivered to everyone"):
+        bus.unsubscribe(session_ref="dev", topics=["alert"])
+    bus.unsubscribe(session_ref="dev", unsubscribe_all=True)
+    bus.send(from_ref="late", to_ref="#alert", body="fixed")
+    assert heard("dev") == ["fixed"]
+
+    bus.topic_set(session_ref="ops", name="notice-board", post="deployer, coordinator")
+    with pytest.raises(PermissionError, match="coordinator,deployer"):
+        bus.send(from_ref="dev", to_ref="#notice-board", body="I pushed")
+    bus.send(from_ref="late", to_ref="#notice-board", body="deploy starts")
+    # Changing one rule keeps the others.
+    rules = {t["name"]: t for t in bus.list_topics()}["notice-board"]
+    assert (rules["deliver"], rules["max_chars"]) == ("everyone", 400)
+    with pytest.raises(ValueError, match="400 characters"):
+        bus.send(from_ref="late", to_ref="#notice-board", body="x" * 401)
+
+
+def test_broadcast_is_refused_only_when_a_topic_reaches_everyone(bus):
+    bus.register(name="a", provider="codex")
+    bus.topic_set(session_ref="a", name="builds", purpose="CI", deliver="ci")
+    bus.send(from_ref="a", to_ref="all", body="still allowed")
+    bus.topics_init(session_ref="a")
+    with pytest.raises(ValueError, match="#alert"):
+        bus.send(from_ref="a", to_ref="all", body="too wide")
+
+
+def test_requests_stay_open_until_answered_and_warn_without_a_receiver(bus):
+    bus.register(name="dev", provider="claude-code")
+    bus.topics_init(session_ref="dev")
+    ask = dict(from_ref="dev", to_ref="#deploy-requests", kind="request")
+    first = bus.send(body="demo", **ask)
+    assert "no deployer" in first["target_warning"]
+
+    bus.register(name="ops", provider="codex", role="deployer")
+    second = bus.send(body="staging", **ask)
+    assert "target_warning" not in second
+    bus.send(from_ref="dev", to_ref="#deploy-requests", body="fyi")
+
+    def queue():
+        return [m["id"] for m in bus.get_topic("deploy-requests", open_only=True)]
+
+    assert queue() == [first["id"], second["id"]]
+    bus.send(from_ref="ops", to_ref="dev", reply_to=first["id"], body="live")
+    assert queue() == [second["id"]]
+
+
+def test_new_session_hears_recent_messages_but_not_the_whole_history(bus):
+    bus.register(name="a", provider="codex")
+    bus.send(from_ref="a", to_ref="all", body="last week")
+    with sqlite3.connect(bus.db_path) as conn:
+        conn.execute("UPDATE messages SET created_at = '2026-01-01T00:00:00.000000Z'")
+    bus.send(from_ref="a", to_ref="all", body="just now")
+    snap = bus.register_and_sync(name="b", provider="codex")
+    assert [m["body"] for m in snap["unread"]] == ["just now"]
+
+
+def test_waiting_session_stays_live(bus, monkeypatch):
+    bus.register(name="ops", provider="codex")
+    monkeypatch.setattr(bus_mod, "WAIT_HEARTBEAT_SECONDS", 0.05)
+    with sqlite3.connect(bus.db_path) as conn:
+        conn.execute("UPDATE sessions SET heartbeat_at = '2026-01-01T00:00:00.000000Z'")
+    assert bus.list_sessions() == []
+    bus.wait_for_messages(session_ref="ops", timeout=0.3, poll_interval=0.05)
+    assert [s["name"] for s in bus.list_sessions()] == ["ops"]
+
+
+def test_worktrees_show_where_each_live_session_works(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+
+    def git(*args):
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", repo, *args],
+            check=True,
+            capture_output=True,
+        )
+
+    repo.mkdir()
+    git("init", "-q", "-b", "main")
+    git("commit", "-q", "--allow-empty", "-m", "first")
+    git("worktree", "add", "-q", "-b", "feature", str(tmp_path / "wt"))
+    git("worktree", "add", "-q", "-b", "unused", str(repo / "nested"))
+    repo, wt = repo.resolve(), (tmp_path / "wt").resolve()
+
+    monkeypatch.chdir(repo)
+    bus = AgentBus(bus_mod.resolve_bus_dir())
+    bus.register(name="lead", provider="codex")
+    bus.register(name="dev", provider="codex")
+    bus.register(name="gone", provider="codex", cwd=str(repo / "nested"))
+    bus.leave(session_ref="gone")
+
+    # A session that registered in the main checkout and then entered its worktree.
+    (wt / "src").mkdir()
+    monkeypatch.chdir(wt / "src")
+    bus.sync(session_ref="dev")
+
+    trees = {w["path"]: w for w in bus.list_worktrees()}
+    who = {p: [s["name"] for s in w["sessions"]] for p, w in trees.items()}
+    assert who == {str(repo): ["lead"], str(wt): ["dev"], str(repo / "nested"): []}
+    assert trees[str(wt)]["branch"] == "feature"
+
+
+def test_unknown_topics_are_refused_until_someone_states_their_purpose(bus):
+    bus.register(name="a", provider="codex", topics=["anything"])
+    bus.topics_init(session_ref="a")
+    for post in (
+        lambda: bus.send(from_ref="a", to_ref="#maps", body="hi"),
+        lambda: bus.subscribe(session_ref="a", topics=["maps"]),
+        lambda: bus.register(name="b", provider="codex", topics=["maps"]),
+    ):
+        with pytest.raises(ValueError, match="#notice-board"):
+            post()
+    with pytest.raises(ValueError, match="purpose"):
+        bus.topic_set(session_ref="a", name="maps")
+
+    bus.topic_set(session_ref="a", name="maps", purpose="Map viewer and layers")
+    bus.register(name="b", provider="codex", topics=["maps"])
+    bus.send(from_ref="a", to_ref="#maps", body="new layer")
+    assert [m["body"] for m in bus.inbox(session_ref="b", topic="maps")] == [
+        "new layer"
+    ]
+
+    # Pruning drops the unused topic an agent added, never the standard ones.
+    with sqlite3.connect(bus.db_path) as conn:
+        conn.execute("DELETE FROM messages")
+        conn.execute("UPDATE topics SET updated_at = '2026-01-01T00:00:00.000000Z'")
+    bus.prune(days=7)
+    assert len(bus.list_topics()) == 4
+
+
+def test_wait_for_a_reply_ends_even_if_a_hook_already_read_it(bus):
+    bus.register(name="dev", provider="claude-code")
+    bus.register(name="ops", provider="codex")
+    ask = bus.send(from_ref="dev", to_ref="ops", kind="request", body="deploy?")
+    bus.send(from_ref="ops", to_ref="dev", reply_to=ask["id"], body="done")
+    bus.check(session_ref="dev", mark_read=True)
+    got = bus.wait_for_messages(session_ref="dev", reply_to=ask["id"], timeout=0.2)
+    assert [m["body"] for m in got] == ["done"]

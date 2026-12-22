@@ -177,12 +177,10 @@ def test_manifests_and_marketplaces_are_valid() -> None:
 
 
 @_REPO_ONLY
-def test_role_rules_are_the_same_in_every_skill() -> None:
+def test_routing_and_role_rules_are_the_same_in_every_skill() -> None:
     def section(path: Path) -> str:
         text = path.read_text(encoding="utf-8")
-        return text.split("## If a coordinator is on the bus\n")[1].split(
-            "\n## Scratchpad"
-        )[0]
+        return text.split("## Where a message goes\n")[1].split("\n## Scratchpad")[0]
 
     source = section(REPO_ROOT / "skills" / "agent-bus" / "SKILL.md")
     copies = sorted(PLUGINS_DIR.glob("*/skills/agent-bus/SKILL.md"))
@@ -773,6 +771,23 @@ def test_claude_code_hook_lifecycle(tmp_path: Path) -> None:
         ).stdout
         == ""
     )
+
+    # A message sent during a turn arrives after the next shell command, and only in
+    # the session itself: a subagent would swallow it.
+    _run_cli(cli, repo, "send", "--as", "agy-ui", "--to", "claude-api", "Stop now")
+    after_command = {
+        **base,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "ls"},
+        "tool_response": {"exit_code": 0},
+    }
+    heard = [
+        _run_hook(hook, payload, cwd=repo, env_extra=env).stdout
+        for payload in ({**after_command, "agent_id": "a1"}, after_command)
+    ]
+    assert heard[0] == ""
+    assert "Stop now" in heard[1]
 
     conflict = json.loads(
         _run_hook(

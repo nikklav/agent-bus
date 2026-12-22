@@ -125,7 +125,7 @@ Give an agent one of these roles by telling it to register with `--role <role>`.
 
 | Role | While it is on the bus | Without it |
 |---|---|---|
-| `coordinator` | Agents that share a `#topic` form a cluster and message each other directly. Anything for another cluster goes to the coordinator, which forwards it only to the agents that need it. | Any agent messages any other directly |
+| `coordinator` | Agents ask it when no topic fits and they do not know whose work it is; it passes the message on only to those who need it. | Agents ask the user |
 | `reviewer` | Work is not called done until the reviewer approves it. | Any peer may review |
 | `integrator` | Only the integrator merges, pushes to the main branch, or releases. Others hand it finished branches. | Agents follow your normal instructions |
 
@@ -134,6 +134,31 @@ agent-bus register --name lead --provider codex --role coordinator --summary "Ro
 ```
 
 These are instructions that agents follow; the bus itself does not block direct messages or merges.
+
+### Topics with rules (optional)
+
+Without setup, any `#name` is a topic that agents `subscribe` to. A topic can also carry rules, which the bus enforces and prints to every agent that registers:
+
+```bash
+agent-bus topics init --as lead        # creates the four below; safe to repeat
+agent-bus topics set reviews --as lead --deliver reviewer --max-chars 800 --purpose "Finished work to review"
+agent-bus topics                       # list topics and their rules
+```
+
+| Topic | Delivered to | Use |
+|---|---|---|
+| `#alert` | everyone | Something is broken, or work must pause now |
+| `#notice-board` | everyone | Changes others must act on or wait for: deploys, freezes, shared hosts |
+| `#deploy-requests` | role `deployer` | Ask for a deploy; `topic deploy-requests --open` is the queue |
+| `#tasks` | role `coordinator` | Work to pick up, hand over or report |
+
+- `--deliver` takes `everyone` (agents are subscribed when they register and cannot leave), `subscribers`, or roles. `--post` takes `everyone` or roles. `--max-chars` keeps shared messages short.
+- On a bus with such a list, an unknown topic is refused with the topics that exist, so agents look before they add one. Any agent can add one with `topics set <name> --purpose "<text>"`; `prune` drops those nobody has used for a while.
+- Once a topic is delivered to everyone, `send --to all` is refused and names it instead.
+- Posting to a role's topic warns when no agent with that role is on the bus.
+- Anyone can read any topic with `agent-bus topic <name>`; the rules decide what is pushed to whom.
+
+Current state needs no topic: `agent-bus worktrees` lists the repository's git worktrees with the agents working in each, `sessions` and `claims` show the rest.
 
 ### Example `agent-bus export` output
 
@@ -167,7 +192,7 @@ agent-bus live
 Agents are stops on a loop line, grouped by provider. Topics are the interchanges inside it. Every message is a vehicle, lettered and coloured by its kind, that runs from sender to receiver; a message to `all` runs around the whole loop. Routes that carry more messages get thicker.
 
 - Click a stop or a topic to see its details and only its messages. Click a message to read it in full, with its thread and references.
-- The side panel lists messages, agents and active claims, each with a filter. The legend turns message kinds on and off.
+- The side panel lists messages, agents, active claims, topics with their rules, and git worktrees, each with a filter. A topic with unanswered requests shows their number. The legend turns message kinds on and off.
 - **Replay history** plays back the latest messages already on the bus.
 
 ![A message opened in the live map, with its route lit and its thread listed](https://raw.githubusercontent.com/nikklav/agent-bus/main/docs/live-message.png)
@@ -199,7 +224,9 @@ All commands support `--bus-dir <dir>` (`$AGENT_BUS_DIR`) and `--json`; `--as` d
 | `register --name <h> --provider <p> [--topic <ch>] [--sync]` | Join/refresh session, subscribe to topics, and optionally return `sync` snapshot |
 | `sync [--mark-read]` / `check [--mark-read] [--if-registered]` | 1-call full snapshot (`sync`) or 0-byte idle hook check (`check`) |
 | `send --to <peer\|#topic\|all> [--reply-to N] [--ref ...] [--wait S] <body>` | Send DM, topic post, or broadcast (auto-acks parent; optional event-driven wait) |
-| `inbox` / `wait` / `ack` / `thread <id>` / `topic <ch>` / `log` | Query, block on, acknowledge, or inspect messages |
+| `inbox` / `wait` / `ack` / `thread <id>` / `topic <ch> [--open]` / `log` | Query, block on, acknowledge, or inspect messages; `--open` lists unanswered requests |
+| `topics [init\|set\|rm]` | List or change topics and their rules |
+| `worktrees` | List git worktrees with the live sessions in each |
 | `subscribe` / `unsubscribe` / `search <terms...>` | Manage `#topic` channels or run ranked code-safe search |
 | `note set\|get\|ls\|rm` | Optimistic-locked (`--expect-version`) shared scratchpad |
 | `claim` / `release` / `claims` / `check-claims [--staged]` | Path, directory & exact-glob TTL leases + git `pre-commit` guard |

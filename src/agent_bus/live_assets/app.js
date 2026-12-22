@@ -171,10 +171,37 @@ function claimRow(row, claim) {
     [model.nameOf(claim.session_id), claim.note].filter(Boolean).join(": "));
 }
 
+const audience = (who) => (who === "everyone" || who === "subscribers" ? who : `role ${who.split(",").join(" or ")}`);
+const agentsIn = (path) => [...model.agents.values()].filter((a) => !a.past && a.worktree === path);
+
+function topicRow(row, topic) {
+  cells(row, topic.open ? { className: "open", text: topic.open } : { className: "topic" }, `#${topic.name}`,
+    plural(topic.members, "agent"), topic.purpose || (topic.deliver ? `Delivered to ${audience(topic.deliver)}` : "No rules"));
+}
+
+function worktreeRow(row, tree) {
+  const here = tree.agents.map((a) => a.name).join(", ");
+  cells(row, { className: tree.agents.length ? "stop active" : "stop past" }, tree.path.split("/").pop(),
+    tree.exists ? tree.main ? "main checkout" : "" : "folder missing",
+    `${here || "Nobody working here"}. ${tree.branch || "No branch"}`);
+}
+
+/** Topics with rules first, then the ones agents simply subscribed to. */
+function allTopics() {
+  const members = new Map([...model.topics.keys()].map((name) => [name, 0]));
+  for (const agent of model.agents.values()) {
+    if (!agent.past) for (const name of agent.topics) members.set(name, (members.get(name) ?? 0) + 1);
+  }
+  return [...members].map(([name, count]) => ({ name, open: 0, ...model.topics.get(name), members: count }))
+    .sort((a, b) => b.open - a.open || !a.deliver - !b.deliver || a.name.localeCompare(b.name));
+}
+
 // -- side panel ------------------------------------------------------------
 
 const list = new VirtualList($("list"), (item) => {
   if (tab === "messages") openMessage(item.id);
+  else if (tab === "topics") select({ type: "topic", id: item.name });
+  else if (tab === "worktrees") { if (item.agents.length) select({ type: "agent", id: item.agents[0].id }); }
   else select({ type: "agent", id: tab === "agents" ? item.id : item.session_id });
 });
 let shownTopId = 0;
@@ -213,6 +240,17 @@ function refreshPanel() {
       .sort((a, b) => a.past - b.past || a.name.localeCompare(b.name));
     fill = agentRow;
     empty = model.agents.size ? "No agents match." : "No agents have registered.";
+  } else if (tab === "topics") {
+    items = allTopics().filter((t) => `#${t.name} ${t.purpose ?? ""}`.toLowerCase().includes(query));
+    fill = topicRow;
+    empty = query ? "No topics match." : "No topics yet. Run agent-bus topics init to create the standard ones.";
+  } else if (tab === "worktrees") {
+    items = model.worktrees
+      .map((w, index) => ({ ...w, main: index === 0, agents: agentsIn(w.path) }))
+      .filter((w) => `${w.path} ${w.branch} ${w.agents.map((a) => a.name).join(" ")}`.toLowerCase().includes(query))
+      .sort((a, b) => !a.agents.length - !b.agents.length);
+    fill = worktreeRow;
+    empty = query ? "No worktrees match." : "This bus is not in a git repository.";
   } else {
     items = model.liveClaims()
       .filter((c) => `${c.resource} ${c.note} ${model.nameOf(c.session_id)}`.toLowerCase().includes(query));
@@ -265,10 +303,11 @@ function showFocus() {
   if (box.hidden) { focusKey = ""; return; }
   const agent = focus.type === "agent" ? model.agents.get(focus.id) : null;
   const claims = agent ? model.liveClaims().filter((c) => c.session_id === agent.id) : [];
+  const rules = agent ? null : model.topics.get(focus.id);
   const members = agent ? [] : [...model.agents.values()].filter((a) => a.topics.includes(focus.id));
   // Rebuild only on change, so links in the card stay clickable under load.
   const key = JSON.stringify([focus, agent && { ...agent, seenAt: ago(agent.seenAt), heartbeat_at: 0 },
-    claims.map((c) => c.resource), members.map((a) => a.id)]);
+    claims.map((c) => c.resource), members.map((a) => a.id), rules]);
   if (key === focusKey) return;
   focusKey = key;
   const clear = h("button", { type: "button", className: "plain", onclick: () => select(null) }, "Show all messages");
@@ -282,16 +321,22 @@ function showFocus() {
       agent.role ? h("p", { dir: "auto" }, agent.role) : "",
       agent.summary ? h("p", { dir: "auto" }, agent.summary) : "",
       agent.branch ? h("p", { className: "soft" }, `Branch ${agent.branch}`) : "",
+      agent.worktree ? h("p", { className: "soft" }, `Worktree ${agent.worktree.split("/").pop()}`) : "",
       agent.topics.length ? h("p", { className: "tags" }, ...agent.topics.map((t) => link("topic", t, `#${t}`))) : "",
       claims.length ? h("p", {}, `Holds ${claims.map((c) => c.resource).join(", ")}`) : "",
     );
   } else {
     box.replaceChildren(
       h("div", { className: "split" }, h("h2", {}, focus.type === "topic" ? `#${focus.id}` : focus.id), clear),
+      rules?.purpose ? h("p", { dir: "auto" }, rules.purpose) : "",
+      rules ? h("p", { className: "soft" }, `Delivered to ${audience(rules.deliver)}. ${
+        rules.post === "everyone" ? "Everyone" : `Only ${audience(rules.post)}`} may post${
+        rules.max_chars ? `, up to ${rules.max_chars} characters` : ""}.`) : "",
+      rules?.open ? h("p", {}, h("strong", {}, `${plural(rules.open, "request")} waiting for an answer`)) : "",
       members.length
         ? h("p", { className: "tags" }, ...members.slice(0, 40).map((a) => link("agent", a.id, a.name)),
           members.length > 40 ? `and ${members.length - 40} more` : "")
-        : h("p", { className: "soft" }, "No subscribers."),
+        : h("p", { className: "soft" }, "Nobody here receives it."),
     );
   }
 }
@@ -411,11 +456,12 @@ function refreshMap() {
       topics.get(topic).push(agent.id);
     }
   }
-  map.setAgents(shown, topics, model.messages);
+  map.setAgents(shown, topics, model.messages, model.topics);
   $("project").textContent = model.project || "agent-bus";
   document.title = model.project ? `${model.project} live` : "agent-bus live";
   $("summary").textContent = model.state === "ready"
-    ? `${plural(present, "agent")} here${blocked ? `, ${blocked} blocked` : ""}, ${model.perMinute(now)} in the last minute`
+    ? `${plural(present, "agent")} here${blocked ? `, ${blocked} blocked` : ""}${
+      model.openRequests() ? `, ${plural(model.openRequests(), "open request")}` : ""}, ${model.perMinute(now)} in the last minute`
     : "";
   $("replay").disabled = !model.messages.length;
   showNotice(shown.length);
@@ -531,7 +577,7 @@ function connect() {
   source.addEventListener("changes", (event) => {
     const changes = JSON.parse(event.data);
     const added = model.apply(changes);
-    if (changes.agents || changes.removed || changes.claims) refreshMap();
+    if (changes.agents || changes.removed || changes.claims || changes.topics) refreshMap();
     const shown = mutedKinds.size ? added.filter((m) => !mutedKinds.has(m.kind)) : added;
     bringBack(shown, VISIT_MS);
     map.run(shown);
