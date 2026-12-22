@@ -1810,7 +1810,8 @@ class AgentBus:
                 r[0]
                 for r in conn.execute(
                     "SELECT name FROM sessions WHERE status != 'done' "
-                    "ORDER BY heartbeat_at DESC LIMIT 15"
+                    "AND heartbeat_at >= ? ORDER BY heartbeat_at DESC LIMIT 15",
+                    (_iso_from_ns(_now_ns() - STALE_WARN_SECONDS * 1_000_000_000),),
                 )
             ]
             here = f"; on the bus: {', '.join(names)}" if names else ""
