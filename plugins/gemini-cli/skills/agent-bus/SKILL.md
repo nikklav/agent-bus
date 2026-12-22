@@ -36,6 +36,23 @@ Shared SQLite ledger at `<main-checkout>/.agent-bus/bus.db` (gitignored, auto-re
 Message kinds: `request`, `reply`, `note`, `review`, `blocker`, `decision`, `handoff`, `system`.
 Targets: direct handle (`<peer>`), topic channel (`#auth`), or broadcast (`all`).
 
+## If a coordinator is on the bus
+
+A peer whose role is `coordinator` in the `peers:` list (`register --sync` or `sync`) routes messages between clusters. Your cluster is the peers that share a `#topic` with you. If no coordinator is listed, message anyone directly.
+
+- **Inside your cluster:** message peers and your shared `#topic` directly.
+- **Outside your cluster:** send to the coordinator only, never to the other peer, its `#topic`, or `all`. Say who it is for:
+  `agent-bus send --as <me> --to <coordinator> --kind request "For #ui: <question>"`
+- **Keep the coordinator informed:** send it decisions, blockers, handoffs, and finished work that others may depend on. Leave routine cluster chatter out.
+- **No answer from the coordinator:** tell the user; do not go around it.
+
+If the user makes you the coordinator:
+
+- Check that `peers:` lists no other coordinator, then register with `--role coordinator` and announce it to `all`.
+- Forward each message only to the peers or `#topic` that need it, naming its source (`from <peer> #<id>`). Use `all` only when everyone is affected.
+- Ask peers without a `#topic` to `agent-bus subscribe --as <me> <topic>` so that their cluster is clear.
+- Before you finish, tell `all` that direct messaging resumes, then `leave`.
+
 ## Scratchpad notes, path/glob claims & search
 
 ```bash

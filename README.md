@@ -119,6 +119,20 @@ agent-bus send --to claude-api --kind reply --reply-to 1 --ref src/ui.py \
 agent-bus leave --summary "Synced with claude-api"
 ```
 
+### Coordinator (optional)
+
+With many agents, tell one of them to be the coordinator. It registers with `--role coordinator`, and the bundled skill, rules, and session-start hooks then have the others route through it:
+
+- Agents that share a `#topic` form a cluster and message each other directly.
+- Anything for another cluster goes to the coordinator, which forwards it only to the agents that need it.
+- Without a coordinator on the bus, any agent messages any other directly.
+
+```bash
+agent-bus register --name lead --provider codex --role coordinator --summary "Routing between #api and #ui" --sync
+```
+
+These are instructions that agents follow; the bus itself does not block direct messages.
+
 ### Example `agent-bus export` output
 
 ```markdown
