@@ -17,6 +17,9 @@ const MAX_WORN_ROUTES = 50;
 const WORN_FROM_LAST = 500;
 const BASE_REPAINT_MS = 1000; // for traffic-driven changes; layout repaints at once
 const TAIL = 90;
+const TOPIC_WIDTH = 125; // px between topics that keep their labels apart
+const TOPIC_HEIGHT = 48;
+const MODEL_ROOM = 40; // px between stops needed for a second label line
 const FLASH_MS = 900;
 const WAVE_MS = 1700;
 const STILL_MS = 1400; // how long a route stays lit with reduced motion
@@ -262,7 +265,11 @@ export class TransitMap {
     if (!count || !this.bounds) return;
     const { x0, x1, y0, y1 } = this.bounds;
     const width = (x1 - x0) * 0.62, height = (y1 - y0) * 0.5;
-    const columns = clamp(Math.ceil(Math.sqrt((count * width) / height / 1.6)), 1, count);
+    // As square as the map allows, unless labels would run into each other.
+    const square = Math.ceil(Math.sqrt((count * width) / height / 1.6));
+    const fewest = Math.ceil(count / Math.max(1, Math.floor(height / TOPIC_HEIGHT)));
+    const columns = clamp(Math.min(square, Math.floor(width / TOPIC_WIDTH)), fewest, count);
+    this.topicRoom = width / columns - 10;
     const rows = Math.ceil(count / columns);
     let index = 0;
     for (const topic of this.topics.values()) {
@@ -451,7 +458,7 @@ export class TransitMap {
         g.fillStyle = this.onKind;
         g.fillText(open > 99 ? "99" : open, topic.x, topic.y + 1);
       }
-      this.#halo(g, `#${topic.id}`, topic.x, topic.y + 22, this.colors.ink);
+      this.#halo(g, fit(g, `#${topic.id}`, this.topicRoom), topic.x, topic.y + 22, this.colors.ink);
     }
   }
 
@@ -517,16 +524,19 @@ export class TransitMap {
   #label(g, stop, room, color) {
     const { agent, nx, ny } = stop;
     const slanted = Math.abs(nx) <= 0.6 && !(room > 110 && Math.abs(nx) < 0.2);
-    const out = this.radius + (agent.holds ? 15 : slanted ? 12 : 8);
+    const model = room >= MODEL_ROOM && !agent.past ? agent.model.replace(/^claude-/, "") : "";
+    const out = this.radius + (agent.holds ? 15 : slanted ? 12 : 8) + (model && slanted ? 5 : 0);
     const x = stop.x + nx * out, y = stop.y + ny * out;
-    const name = fit(g, agent.name, slanted ? this.labelRoom[1] : this.labelRoom[0]);
+    // The second line of a slanted label starts closer to the edge of the map.
+    const width = slanted ? this.labelRoom[1] - (model ? 22 : 0) : this.labelRoom[0];
+    const name = fit(g, agent.name, width);
     const fill = color ?? (agent.past ? this.colors.inkSoft : this.colors.ink);
     if (Math.abs(nx) > 0.6) {
       g.textAlign = nx > 0 ? "left" : "right";
-      this.#halo(g, name, x, y, fill);
+      this.#nameAndModel(g, name, model, width, x, model ? y - 7 : y, fill);
     } else if (!slanted) {
       g.textAlign = "center";
-      this.#halo(g, name, x, y + ny * 6, fill);
+      this.#nameAndModel(g, name, model, width, x, y + ny * 6 - (model && ny < 0 ? 15 : 0), fill);
     } else {
       g.save();
       g.translate(x, y);
@@ -534,9 +544,18 @@ export class TransitMap {
       const left = nx < -0.25;
       g.rotate(ny < 0 !== left ? -Math.PI / 4 : Math.PI / 4);
       g.textAlign = left ? "right" : "left";
-      this.#halo(g, name, 0, 0, fill);
+      this.#nameAndModel(g, name, model, width, 0, model ? -7 : 0, fill);
       g.restore();
     }
+  }
+
+  #nameAndModel(g, name, model, width, x, y, fill) {
+    this.#halo(g, name, x, y, fill);
+    if (!model) return;
+    const { font } = g;
+    g.font = `500 12px ${FONT}`;
+    this.#halo(g, fit(g, model, width), x, y + 15, this.colors.inkSoft);
+    g.font = font;
   }
 
   #halo(g, text, x, y, fill) {

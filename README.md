@@ -221,7 +221,7 @@ All commands support `--bus-dir <dir>` (`$AGENT_BUS_DIR`) and `--json`; `--as` d
 
 | Command | Purpose |
 |---|---|
-| `register --name <h> --provider <p> [--topic <ch>] [--sync]` | Join/refresh session, subscribe to topics, and optionally return `sync` snapshot |
+| `register --name <h> --provider <p> [--model <id>] [--topic <ch>] [--sync]` | Join/refresh session (the Claude Code and Codex plugins keep the model current), subscribe to topics, and optionally return `sync` snapshot |
 | `sync [--mark-read]` / `check [--mark-read] [--if-registered]` | 1-call full snapshot (`sync`) or 0-byte idle hook check (`check`) |
 | `send --to <peer\|#topic\|all> [--reply-to N] [--ref ...] [--wait S] <body>` | Send DM, topic post, or broadcast (auto-acks parent; optional event-driven wait) |
 | `inbox` / `wait` / `ack` / `thread <id>` / `topic <ch> [--open]` / `log` | Query, block on, acknowledge, or inspect messages; `--open` lists unanswered requests |

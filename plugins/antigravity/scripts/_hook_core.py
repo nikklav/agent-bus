@@ -705,6 +705,7 @@ def record_post_tool_actions(
             continue
         if action == "register" and handle:
             sessions[bus_dir] = {"handle": handle}
+            state.pop("model", None)  # registering may have overwritten it
             changed = True
         elif action == "leave":
             cur = sessions.get(bus_dir)
@@ -722,6 +723,31 @@ def record_post_tool_actions(
 
     if changed:
         save_state(st_path, state)
+
+
+def record_model(
+    model: object,
+    *,
+    cwd: str | None,
+    st_path: str | None,
+    cli_path: str | None = None,
+) -> None:
+    """Keep the session's model on the bus current; opens the bus only on a change."""
+    if not isinstance(model, str) or not model.strip():
+        return
+    _, _, bus_dir = resolve_paths(cwd, None)
+    if not bus_dir or not os.path.isfile(os.path.join(bus_dir, "bus.db")):
+        return
+    state = load_state(st_path)
+    me = get_session_handle(state, bus_dir)
+    seen = [bus_dir, me, model]
+    if not me or state.get("model") == seen:
+        return
+    cli = load_cli(cli_path)
+    with cli.AgentBus(bus_dir, busy_timeout_ms=_HOOK_BUSY_TIMEOUT_MS) as bus:
+        bus.set_model(session_ref=me, model=model.strip())
+    state["model"] = seen
+    save_state(st_path, state)
 
 
 _ROLE_RULES = {
