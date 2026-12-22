@@ -38,6 +38,7 @@ export class TransitMap {
     this.order = [];
     this.zones = [];
     this.topics = new Map();
+    this.rules = new Map(); // topic name -> its rules and unanswered requests
     this.hiddenTopics = 0;
     this.worn = [];
     this.routes = new Map();
@@ -64,7 +65,7 @@ export class TransitMap {
   // -- state in ------------------------------------------------------------
 
   /** Set which agents and topics are on the map. */
-  setAgents(agents, subscriptions, messages) {
+  setAgents(agents, subscriptions, messages, rules) {
     const shown = agents.length > MAX_STOPS
       ? [...agents].sort((a, b) => b.seenAt - a.seenAt).slice(0, MAX_STOPS)
       : [...agents];
@@ -79,6 +80,7 @@ export class TransitMap {
     }
     for (const agent of shown) this.stops.get(agent.id).agent = agent;
     this.messages = messages;
+    this.rules = rules;
     this.#setTopics(shown, subscriptions);
     this.#paintBaseSoon();
   }
@@ -228,7 +230,8 @@ export class TransitMap {
   }
 
   #setTopics(agents, subscriptions) {
-    const score = new Map();
+    // Topics with rules are the bus's fixed structure, so they rank first.
+    const score = new Map([...this.rules.keys()].map((name) => [name, 1e6]));
     for (const agent of agents) {
       for (const topic of agent.topics) score.set(topic, (score.get(topic) ?? 0) + 0.01);
     }
@@ -436,13 +439,18 @@ export class TransitMap {
     g.textAlign = "center";
     g.textBaseline = "middle";
     for (const topic of this.topics.values()) {
-      g.fillStyle = this.colors.raised;
-      g.strokeStyle = this.colors.ink;
+      const open = this.rules.get(topic.id)?.open ?? 0;
+      g.fillStyle = open ? this.colors.request : this.colors.raised;
+      g.strokeStyle = topic.id === "alert" ? this.colors.blocker : open ? this.colors.request : this.colors.ink;
       g.lineWidth = 3.5;
       g.beginPath();
       g.roundRect(topic.x - 15, topic.y - 8, 30, 16, 8);
       g.fill();
       g.stroke();
+      if (open) {
+        g.fillStyle = this.onKind;
+        g.fillText(open > 99 ? "99" : open, topic.x, topic.y + 1);
+      }
       this.#halo(g, `#${topic.id}`, topic.x, topic.y + 22, this.colors.ink);
     }
   }

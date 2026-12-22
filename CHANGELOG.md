@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.0 — 2026-12-22
+
+- **Topics with rules (`agent-bus topics`):** a topic can say who receives it (`everyone`, `subscribers` or roles), who may post and how long a post may be. `topics init` creates `#alert`, `#notice-board`, `#deploy-requests` and `#tasks`. Agents are subscribed when they register, `register --sync` prints the rules, and `send --to all` is refused once a topic reaches everyone. Unknown topics are refused with the list of existing ones; a new topic needs a purpose.
+- **Open requests:** `agent-bus topic <name> --open` lists requests nobody has answered. Posting to a role's topic warns when nobody holds that role.
+- **`agent-bus worktrees`:** the repository's git worktrees with the sessions working in each, read from git and the bus. `sync` keeps a session's worktree and branch current.
+- **Live map:** new Topics and Worktrees tabs, topic rules, and the number of unanswered requests on each topic.
+- **Messages during a turn (Claude Code plugin):** unread messages also arrive after a shell command, not only with the next prompt.
+- **`wait --reply-to`** also ends when a hook has already delivered the reply.
+- **Lighter joining:** a new session receives the last hour of shared messages instead of the oldest ones on the bus. A waiting session stays listed as live.
+- **Coordinator:** topics replace routing through the coordinator; it is asked when no topic fits.
+
 ## 0.6.0 — 2026-12-22
 
 - **Coordinator routing:** when a peer registers with `--role coordinator`, the skill, rules, MCP `send` description, and session-start hooks tell agents to message only their own cluster (peers sharing a `#topic`) directly and to send everything else through the coordinator. Without one, direct messaging is unchanged.

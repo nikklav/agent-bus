@@ -297,3 +297,36 @@ def test_cli_serves_the_page_and_other_commands_never_load_it(tmp_path):
         check=True,
     ).stdout
     assert out.splitlines()[-1] == "False False"
+
+
+def test_topics_with_open_requests_and_worktrees_follow_the_bus(bus_dir, open_tab):
+    project = Path(bus_dir).parent
+    (project / ".git").mkdir(parents=True)
+    (project / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    bus = AgentBus(bus_dir)
+    bus.register(name="ops", provider="codex", role="deployer", cwd=str(project))
+    bus.topics_init(session_ref="ops")
+
+    tab = open_tab()
+    _, snapshot = tab.next()
+    assert {t["name"]: t["open"] for t in snapshot["topics"]}["deploy-requests"] == 0
+    assert [w["branch"] for w in snapshot["worktrees"]] == ["main"]
+    assert snapshot["agents"][0]["worktree"] == str(project)
+
+    bus.register(name="dev", provider="codex", cwd="/elsewhere")
+    ask = bus.send(
+        from_ref="dev", to_ref="#deploy-requests", kind="request", body="ship"
+    )
+    topics = tab.until("topics")["topics"]
+    assert {t["name"]: t["open"] for t in topics}["deploy-requests"] == 1
+    bus.send(from_ref="ops", to_ref="dev", reply_to=ask["id"], body="done")
+    topics = tab.until("topics")["topics"]
+    assert {t["name"]: t["open"] for t in topics}["deploy-requests"] == 0
+
+
+def test_bus_from_before_topic_rules_still_shows(bus_dir, open_tab):
+    AgentBus(bus_dir).register(name="a", provider="codex")
+    with sqlite3.connect(Path(bus_dir) / "bus.db") as conn:
+        conn.execute("DROP TABLE topics")
+    _, snapshot = open_tab().next()
+    assert (snapshot["state"], snapshot["topics"]) == ("ready", [])

@@ -25,7 +25,7 @@ import os
 import sys
 import time
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 _ASCII_LOWER_ALNUM = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
 _NAME_CHARS = _ASCII_LOWER_ALNUM | frozenset("_-")
@@ -47,8 +47,12 @@ VALID_KINDS = (
 DEFAULT_CLAIM_TTL = 1800
 STALE_WARN_SECONDS = 7200
 BUSY_RETRIES = 25
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 HEARTBEAT_SKIP_SECONDS = 30.0
+# A waiting session stays listed as a live peer (sessions go stale after 2 h).
+WAIT_HEARTBEAT_SECONDS = 900.0
+# A new session is caught up on recent shared messages, not on the whole history.
+NEW_SESSION_CATCHUP_SECONDS = 3600.0
 _MAX_MCP_FRAME_BYTES = 64 * 1024 * 1024
 _LIBC_INOTIFY = None
 _LIBC_CHECKED = False
@@ -73,28 +77,40 @@ Shared SQLite ledger at `<main-checkout>/.agent-bus/bus.db` (gitignored, auto-re
   `agent-bus send --as <me> --to <peer> --kind reply --reply-to <id> "<answer>"`
 - **Idle peer in another app:** omit `--wait`; send the message, set `agent-bus status --as <me> --state idle`, and tell the user which `<peer>` and `#<id>` are waiting.
 
-Kinds: `request`, `reply`, `note`, `review`, `blocker`, `decision`, `handoff`, `system`. Address DMs (`<peer>`), topics (`#auth`), or everyone (`all`).
+Kinds: `request`, `reply`, `note`, `review`, `blocker`, `decision`, `handoff`, `system`. Address DMs (`<peer>`), topics (`#auth`), or everyone (`all`, only on a bus without shared topics).
 
-## If a coordinator is on the bus
+## Where a message goes
 
-A peer whose role is `coordinator` in the `peers:` list (`register --sync` or `sync`) routes messages between clusters. Your cluster is the peers that share a `#topic` with you. If no coordinator is listed, message anyone directly.
+`register --sync` prints the bus's topics with their purpose, who receives them and who may post (later: `agent-bus topics`). If it prints topics, use them:
 
-- **Inside your cluster:** message peers and your shared `#topic` directly.
-- **Outside your cluster:** send to the coordinator only, never to the other peer, its `#topic`, or `all`. Say who it is for:
-  `agent-bus send --as <me> --to <coordinator> --kind request "For #ui: <question>"`
-- **Keep the coordinator informed:** send it decisions, blockers, handoffs, and finished work that others may depend on. Leave routine cluster chatter out.
-- **No answer from the coordinator:** tell the user; do not go around it.
+1. **A topic fits:** post there, once. Never send the same thing to several peers one by one; `all` is off.
+2. **It concerns one peer's work** (its claim, its branch, a reply to it): message that peer.
+3. **Neither, or you do not know whose it is:** ask the peer with the role `coordinator`, if there is one. No answer: tell the user.
 
-If the user makes you the coordinator:
+What everyone receives costs every agent tokens. Before posting to such a topic, ask who has to do something different because of it; if nobody, do not post. Joining, starting, routine pushes and test results are not news.
 
-- Check that `peers:` lists no other coordinator, then register with `--role coordinator` and announce it to `all`.
-- Forward each message only to the peers or `#topic` that need it, naming its source (`from <peer> #<id>`). Use `all` only when everyone is affected.
-- Ask peers without a `#topic` to `agent-bus subscribe --as <me> <topic>` so that their cluster is clear.
-- Before you finish, tell `all` that direct messaging resumes, then `leave`.
+**State is not a message.** Look it up or set it, so that nobody has to be told:
+
+| To know or say | Use |
+|---|---|
+| Who works on what, where | `agent-bus sessions`, `agent-bus worktrees`; yours: `status --summary` |
+| "I am using this" (file, port, host, migration number, LLM quota) | `agent-bus claim --as <me> --ttl <s> port:3000 host:<name> migration:<n>`; others see it in `claims` |
+| What holds right now (a freeze, what runs where) | a note, updated by one owner |
+
+**Waiting for something:** run `agent-bus wait --as <me> --reply-to <id> --timeout 7200` (or `--topic <ch>`) as a background command. An idle session is not woken by the bus; a background command that ends wakes it in most apps.
+
+**Requests** (`--kind request` to a topic) stay open until someone replies with `--reply-to`; `agent-bus topic <ch> --open` lists them. Answer once, when the outcome is known.
+
+**A new topic:** create one when several agents will keep exchanging messages about the same area and no listed topic covers it. Run `agent-bus topics` first; a topic that roughly fits is better than a second one. One question or one finished task is not a topic. Name the area, not the task (`#maps`, not `#fix-popup-3`):
+`agent-bus topics set <area> --as <me> --purpose "<what belongs here>"`, then `subscribe` and tell the peers it concerns. Only its subscribers receive it. `topics rm <area>` when the work is over.
+
+Only on the user's word: `agent-bus topics init --as <me>` (creates `#alert`, `#notice-board`, `#deploy-requests`, `#tasks`), and topics delivered to everyone or to a role (`--deliver everyone|<roles> --post everyone|<roles> --max-chars <n>`).
+
+If the user makes you the coordinator, check that `peers:` lists no other one and register with `--role coordinator`. Pass a message on only to the topic or peers that need it, naming its source (`from <peer> #<id>`).
 
 ## If a reviewer or integrator is on the bus
 
-These roles also count only while listed in `peers:`, and only the user assigns them. If there is a coordinator too, reach them by its routing rules.
+These roles count only while listed in `peers:`, and only the user assigns them.
 
 - **`reviewer`:** send finished work to it with `--kind review --ref <branch-or-sha>`, and do not call the work done until it approves. Without one, any peer may review.
 - **`integrator`:** only it merges, pushes to the main branch, or releases. Hand it finished branches with `--kind handoff --ref <branch>`. Without one, follow your user's normal instructions.
@@ -190,7 +206,47 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         expires_at TEXT NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS topics (
+        name TEXT PRIMARY KEY,
+        purpose TEXT NOT NULL DEFAULT '',
+        deliver TEXT NOT NULL DEFAULT 'subscribers',
+        post TEXT NOT NULL DEFAULT 'everyone',
+        max_chars INTEGER NOT NULL DEFAULT 0,
+        updated_by TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+    )
+    """,
 )
+
+# ``topics init``: name -> (purpose, deliver, post, max_chars).
+STANDARD_TOPICS: dict[str, tuple[str, str, str, int]] = {
+    "alert": (
+        "Stop and read: something is broken, or work must pause now",
+        "everyone",
+        "everyone",
+        400,
+    ),
+    "notice-board": (
+        "Changes others must act on or wait for: deploys, freezes, shared hosts",
+        "everyone",
+        "everyone",
+        400,
+    ),
+    "deploy-requests": (
+        "Ask for a deploy (--kind request); the deployer answers in the thread",
+        "deployer",
+        "everyone",
+        1200,
+    ),
+    "tasks": (
+        "Work to pick up, hand over or report as finished or blocked",
+        "coordinator",
+        "everyone",
+        800,
+    ),
+}
+OPEN_KINDS = ("request", "review", "blocker", "handoff")
 
 VISIBILITY_SQL = """
 (
@@ -435,10 +491,55 @@ def resolve_bus_dir(override: str | None = None) -> str:
     return os.path.join(os.getcwd(), ".agent-bus")
 
 
+def _linked_worktree(bus_dir: str) -> tuple[str, str] | None:
+    """Return ``(root, branch)`` when the cwd is a linked worktree of this bus's repo."""
+    git_dir, common = _find_git_dirs()
+    if not git_dir or not common or git_dir == common:
+        return None
+    if os.path.join(os.path.dirname(common), ".agent-bus") != bus_dir:
+        return None
+    root = _worktree_root(git_dir)
+    return (root, _branch_of(git_dir)) if root else None
+
+
+def _worktree_root(git_dir: str) -> str:
+    try:
+        with open(os.path.join(git_dir, "gitdir"), encoding="utf-8") as fh:
+            return os.path.dirname(fh.readline().strip())
+    except OSError:
+        return ""
+
+
+def _git_worktrees(bus_dir: str) -> list[dict]:
+    """Return path, branch and existence of the repo's checkouts, main one first."""
+    common = os.path.join(os.path.dirname(bus_dir), ".git")
+    if not os.path.isdir(common):
+        return []
+    found = [(os.path.dirname(common), _branch_of(common))]
+    admin = os.path.join(common, "worktrees")
+    for entry in sorted(os.listdir(admin)) if os.path.isdir(admin) else ():
+        git_dir = os.path.join(admin, entry)
+        root = _worktree_root(git_dir)
+        if root:
+            found.append((root, _branch_of(git_dir)))
+    return [
+        {"path": root, "branch": branch, "exists": os.path.isdir(root)}
+        for root, branch in found
+    ]
+
+
+def _worktree_of(roots, cwd: str) -> str:
+    """Return the innermost root that contains ``cwd``, or an empty string."""
+    homes = [r for r in roots if cwd == r or cwd.startswith(r + os.sep)]
+    return max(homes, key=len, default="")
+
+
 def _git_branch() -> str:
     git_dir, _ = _find_git_dirs()
-    if not git_dir:
-        return ""
+    return _branch_of(git_dir) if git_dir else ""
+
+
+def _branch_of(git_dir: str) -> str:
     head_path = os.path.join(git_dir, "HEAD")
     try:
         with open(head_path, encoding="utf-8") as fh:
@@ -483,6 +584,22 @@ def _validate_topic(raw: str) -> str:
             f"invalid topic {raw!r}: use 1-48 chars [a-z0-9._/-] starting with [a-z0-9]"
         )
     return cleaned
+
+
+def _validate_audience(raw: str, *, allow_subscribers: bool) -> str:
+    """Return ``everyone``, ``subscribers`` or a sorted comma list of roles."""
+    parts = sorted({p.strip().lower() for p in raw.split(",") if p.strip()})
+    if not parts:
+        raise ValueError("pass 'everyone' or one or more roles")
+    if len(parts) > 1 and ("everyone" in parts or "subscribers" in parts):
+        raise ValueError("'everyone' and 'subscribers' cannot be combined with roles")
+    if parts == ["subscribers"] and not allow_subscribers:
+        raise ValueError("'subscribers' only applies to --deliver")
+    return ",".join(parts)
+
+
+def _in_audience(audience: str, role: str) -> bool:
+    return audience == "everyone" or role.strip().lower() in audience.split(",")
 
 
 def _parse_topic_target(to_ref: str) -> str | None:
@@ -1733,6 +1850,7 @@ class AgentBus:
         now: str,
     ):
         clean_topics = [_validate_topic(t) for t in (topics or []) if t.strip()]
+        self._require_known(conn, clean_topics)
         explicit_sid = (
             _validate_name(session_id, label="session id")
             if session_id is not None
@@ -1781,12 +1899,16 @@ class AgentBus:
                 raise ValueError(
                     f"session id {sid!r} already belongs to name {owner['name']!r} ({owner['id']})"
                 )
+            seen = conn.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM messages WHERE created_at < ?",
+                (_iso(-NEW_SESSION_CATCHUP_SECONDS),),
+            ).fetchone()[0]
             conn.execute(
                 """
                 INSERT INTO sessions (
                     id, name, provider, model, role, cwd, branch,
                     status, summary, last_seen_msg_id, created_at, heartbeat_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, 0, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
                 """,
                 (
                     sid,
@@ -1797,10 +1919,20 @@ class AgentBus:
                     cwd,
                     branch,
                     summary.strip(),
+                    seen,
                     now,
                     now,
                 ),
             )
+        old_role = existing["role"] if existing is not None else ""
+        for row in conn.execute("SELECT name, deliver FROM topics").fetchall():
+            if _in_audience(row["deliver"], role):
+                clean_topics.append(row["name"])
+            elif _in_audience(row["deliver"], old_role):
+                conn.execute(
+                    "DELETE FROM subscriptions WHERE session_id = ? AND topic = ?",
+                    (sid, row["name"]),
+                )
         for topic in clean_topics:
             conn.execute(
                 "INSERT OR IGNORE INTO subscriptions (session_id, topic, created_at) VALUES (?, ?, ?)",
@@ -1894,6 +2026,7 @@ class AgentBus:
             snap, max_id = self._read_sync_snapshot(
                 conn, me, now=now, cutoff=cutoff, limit=limit
             )
+            snap["topic_rules"] = self._topic_rows(conn)
             if mark_read and max_id > me["last_seen_msg_id"]:
                 conn.execute(
                     "UPDATE sessions SET last_seen_msg_id = MAX(last_seen_msg_id, ?) WHERE id = ?",
@@ -1912,6 +2045,7 @@ class AgentBus:
 
         def _op(conn) -> list[str]:
             me = self._resolve_session(conn, session_ref)
+            self._require_known(conn, clean)
             for topic in clean:
                 conn.execute(
                     "INSERT OR IGNORE INTO subscriptions (session_id, topic, created_at) VALUES (?, ?, ?)",
@@ -1938,13 +2072,26 @@ class AgentBus:
 
         def _op(conn) -> list[str]:
             me = self._resolve_session(conn, session_ref)
+            required = {
+                r["name"]
+                for r in conn.execute(
+                    "SELECT name FROM topics WHERE deliver = 'everyone'"
+                ).fetchall()
+            }
             if unsubscribe_all:
                 conn.execute(
-                    "DELETE FROM subscriptions WHERE session_id = ?", (me["id"],)
+                    """
+                    DELETE FROM subscriptions WHERE session_id = ?
+                      AND topic NOT IN (SELECT name FROM topics WHERE deliver = 'everyone')
+                    """,
+                    (me["id"],),
                 )
             else:
                 if not clean:
                     raise ValueError("pass topic(s) or --all")
+                kept = [t for t in clean if t in required]
+                if kept:
+                    raise ValueError(f"#{kept[0]} is delivered to everyone")
                 placeholders = ",".join("?" for _ in clean)
                 conn.execute(
                     f"DELETE FROM subscriptions WHERE session_id = ? AND topic IN ({placeholders})",
@@ -1956,6 +2103,143 @@ class AgentBus:
             return self._session_topics_map(conn, [me["id"]]).get(me["id"], [])
 
         return self._run_write(_op)
+
+    @staticmethod
+    def _topic_rows(conn) -> list[dict]:
+        return [
+            dict(r)
+            for r in conn.execute(
+                "SELECT name, purpose, deliver, post, max_chars FROM topics ORDER BY name"
+            ).fetchall()
+        ]
+
+    def _require_known(self, conn, topics: list[str]) -> None:
+        """Refuse unknown topics on a bus that keeps a topic list."""
+        listed = self._topic_rows(conn)
+        known = {t["name"] for t in listed}
+        for topic in topics if listed else ():
+            if topic not in known:
+                raise ValueError(
+                    f"no topic #{topic}; use one that fits: "
+                    + "; ".join(f"#{t['name']} ({t['purpose']})" for t in listed)
+                    + f". If none does: agent-bus topics set {topic} --purpose '<text>'"
+                )
+
+    def list_topics(self) -> list[dict]:
+        return self._run_read(self._topic_rows)
+
+    def topic_set(
+        self,
+        *,
+        session_ref: str,
+        name: str,
+        purpose: str | None = None,
+        deliver: str | None = None,
+        post: str | None = None,
+        max_chars: int | None = None,
+    ) -> dict:
+        """Create a topic or change the given rules of an existing one."""
+        clean = _validate_topic(name)
+        if deliver is not None:
+            deliver = _validate_audience(deliver, allow_subscribers=True)
+        if post is not None:
+            post = _validate_audience(post, allow_subscribers=False)
+        if max_chars is not None and max_chars < 0:
+            raise ValueError("max_chars cannot be negative")
+
+        def _op(conn) -> dict:
+            me = self._resolve_session(conn, session_ref)
+            old = conn.execute(
+                "SELECT * FROM topics WHERE name = ?", (clean,)
+            ).fetchone()
+
+            if old is None and not (purpose or "").strip():
+                raise ValueError("a new topic needs a --purpose")
+
+            def pick(new, key, default):
+                return new if new is not None else (old[key] if old else default)
+
+            self._store_topic(
+                conn,
+                clean,
+                pick(purpose, "purpose", ""),
+                pick(deliver, "deliver", "subscribers"),
+                pick(post, "post", "everyone"),
+                pick(max_chars, "max_chars", 0),
+                me["name"],
+            )
+            return next(r for r in self._topic_rows(conn) if r["name"] == clean)
+
+        return self._run_write(_op)
+
+    @staticmethod
+    def _store_topic(conn, name, purpose, deliver, post, max_chars, by) -> None:
+        """Write one topic's rules and bring live sessions' subscriptions in line."""
+        now = _iso()
+        old = conn.execute(
+            "SELECT deliver FROM topics WHERE name = ?", (name,)
+        ).fetchone()
+        conn.execute(
+            """
+            INSERT INTO topics (name, purpose, deliver, post, max_chars, updated_by, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(name) DO UPDATE SET purpose = excluded.purpose,
+                deliver = excluded.deliver, post = excluded.post,
+                max_chars = excluded.max_chars, updated_by = excluded.updated_by,
+                updated_at = excluded.updated_at
+            """,
+            (name, purpose.strip(), deliver, post, max_chars, by, now),
+        )
+        for s in conn.execute(
+            "SELECT id, role FROM sessions WHERE status != 'done'"
+        ).fetchall():
+            if _in_audience(deliver, s["role"]):
+                conn.execute(
+                    "INSERT OR IGNORE INTO subscriptions (session_id, topic, created_at) VALUES (?, ?, ?)",
+                    (s["id"], name, now),
+                )
+            elif old is not None and _in_audience(old["deliver"], s["role"]):
+                conn.execute(
+                    "DELETE FROM subscriptions WHERE session_id = ? AND topic = ?",
+                    (s["id"], name),
+                )
+
+    def topics_init(self, *, session_ref: str) -> list[str]:
+        """Create the missing standard topics; existing ones keep their rules."""
+
+        def _op(conn) -> list[str]:
+            me = self._resolve_session(conn, session_ref)
+            have = {r["name"] for r in self._topic_rows(conn)}
+            added = [n for n in STANDARD_TOPICS if n not in have]
+            for name in added:
+                self._store_topic(conn, name, *STANDARD_TOPICS[name], me["name"])
+            return added
+
+        return self._run_write(_op)
+
+    def topic_remove(self, *, session_ref: str, name: str) -> bool:
+        """Drop a topic's rules; its messages and subscriptions stay."""
+        clean = _validate_topic(name)
+
+        def _op(conn) -> bool:
+            self._resolve_session(conn, session_ref)
+            return (
+                conn.execute("DELETE FROM topics WHERE name = ?", (clean,)).rowcount > 0
+            )
+
+        return self._run_write(_op)
+
+    def list_worktrees(self) -> list[dict]:
+        """Return the repo's git worktrees with the live sessions working in each."""
+        trees = _git_worktrees(self.bus_dir)
+        by_root: dict[str, list[dict]] = {w["path"]: [] for w in trees}
+        for s in self.list_sessions():
+            home = _worktree_of(by_root, s["cwd"])
+            if home:
+                by_root[home].append(
+                    {k: s[k] for k in ("name", "status", "summary", "heartbeat_at")}
+                )
+        return [{**w, "sessions": by_root[w["path"]]} for w in trees]
 
     def update_status(
         self,
@@ -2095,7 +2379,19 @@ class AgentBus:
             if parsed_topic is not None:
                 topic_val = parsed_topic
                 target_name = f"#{parsed_topic}"
+                target_warning = self._check_topic_post(
+                    conn, parsed_topic, sender["role"], body, now_ns
+                )
             elif to_clean.lower() in ("all", "*"):
+                shared = [
+                    f"#{t['name']} ({t['purpose']})"
+                    for t in self._topic_rows(conn)
+                    if t["deliver"] == "everyone"
+                ]
+                if shared:
+                    raise ValueError(
+                        f"'all' is off on this bus; everyone gets {', '.join(shared)}"
+                    )
                 target_name = "all"
             else:
                 target = self._resolve_session(conn, to_clean)
@@ -2181,6 +2477,32 @@ class AgentBus:
         sent = self._run_write(_op)
         _notify_waiters(self._wait_dir)
         return sent
+
+    def _check_topic_post(
+        self, conn, topic: str, role: str, body: str, now_ns: int
+    ) -> str | None:
+        """Enforce a topic's rules; return a warning when nobody will receive the post."""
+        self._require_known(conn, [topic])
+        row = conn.execute("SELECT * FROM topics WHERE name = ?", (topic,)).fetchone()
+        if row is None:
+            return None
+        if not _in_audience(row["post"], role):
+            raise PermissionError(f"only {row['post']} may post to #{topic}")
+        if row["max_chars"] and len(body) > row["max_chars"]:
+            raise ValueError(
+                f"#{topic} takes up to {row['max_chars']} characters, got {len(body)}; "
+                "put the detail in a file, note or commit and pass it with --ref"
+            )
+        if row["deliver"] in ("everyone", "subscribers"):
+            return None
+        cutoff = _iso_from_ns(now_ns - STALE_WARN_SECONDS * 1_000_000_000)
+        live = conn.execute(
+            "SELECT role FROM sessions WHERE status != 'done' AND heartbeat_at >= ?",
+            (cutoff,),
+        ).fetchall()
+        if any(_in_audience(row["deliver"], s["role"]) for s in live):
+            return None
+        return f"no {row['deliver']} is on the bus to receive #{topic}; tell the user"
 
     @staticmethod
     def _hydrate_message(conn, msg_id: int) -> dict:
@@ -2386,11 +2708,26 @@ class AgentBus:
         timeout_s = _check_finite_nonneg(timeout, "timeout", allow_zero=True)
         poll_s = _check_finite_nonneg(poll_interval, "poll_interval", allow_zero=False)
 
+        def _beat() -> float:
+            now = _iso()
+
+            def _op(conn) -> None:
+                me = self._resolve_session(conn, session_ref)
+                conn.execute(
+                    "UPDATE sessions SET heartbeat_at = ? WHERE id = ?", (now, me["id"])
+                )
+
+            self._run_write(_op)
+            return time.monotonic()
+
+        # A reply may already have been read by a hook; it still ends the wait.
+        unread_only = since_id is None and reply_to is None
+
         # Capture signature BEFORE initial inbox read so no message arriving in the window is missed.
         last_sig = self._db_signature()
         msgs = self.inbox(
             session_ref=session_ref,
-            unread_only=(since_id is None),
+            unread_only=unread_only,
             since_id=since_id,
             from_ref=from_ref,
             thread_id=thread_id,
@@ -2402,14 +2739,14 @@ class AgentBus:
             return msgs
 
         deadline = time.monotonic() + timeout_s
-        last_query = time.monotonic()
+        last_query = last_beat = time.monotonic()
 
         with _WaitMultiplexer(self.bus_dir, self.db_path, self._wait_dir) as mux:
             sig = self._db_signature()
             if sig is None or sig != last_sig:
                 msgs = self.inbox(
                     session_ref=session_ref,
-                    unread_only=(since_id is None),
+                    unread_only=unread_only,
                     since_id=since_id,
                     from_ref=from_ref,
                     thread_id=thread_id,
@@ -2428,11 +2765,13 @@ class AgentBus:
                     return []
                 mux.wait(min(poll_s, remaining))
                 now_mono = time.monotonic()
+                if now_mono - last_beat >= WAIT_HEARTBEAT_SECONDS:
+                    last_beat = _beat()
                 sig = self._db_signature()
                 if sig is None or sig != last_sig or (now_mono - last_query) >= 1.0:
                     msgs = self.inbox(
                         session_ref=session_ref,
-                        unread_only=(since_id is None),
+                        unread_only=unread_only,
                         since_id=since_id,
                         from_ref=from_ref,
                         thread_id=thread_id,
@@ -2515,20 +2854,27 @@ class AgentBus:
 
         return self._run_read(_op)
 
-    def get_topic(self, topic: str, *, limit: int = 50) -> list[dict]:
+    def get_topic(
+        self, topic: str, *, limit: int = 50, open_only: bool = False
+    ) -> list[dict]:
+        """Return a topic's latest messages, or only its unanswered requests."""
         _check_pos_limit(limit)
         clean = _validate_topic(topic)
+        open_sql = ""
+        if open_only:
+            kinds = ", ".join(f"'{k}'" for k in OPEN_KINDS)
+            open_sql = f"AND m.acked_at IS NULL AND m.kind IN ({kinds})"
 
         def _op(conn) -> list[dict]:
             rows = conn.execute(
-                """
+                f"""
                 SELECT m.*,
                        sf.name AS from_name, sf.provider AS from_provider,
                        st.name AS to_name, st.provider AS to_provider
                 FROM messages m
                 JOIN sessions sf ON sf.id = m.from_session
                 LEFT JOIN sessions st ON st.id = m.to_session
-                WHERE m.topic = ?
+                WHERE m.topic = ? {open_sql}
                 ORDER BY m.id DESC
                 LIMIT ?
                 """,
@@ -3117,14 +3463,25 @@ class AgentBus:
         except ValueError:
             hb_age = HEARTBEAT_SKIP_SECONDS
         needs_hb = hb_age >= HEARTBEAT_SKIP_SECONDS
+        # Sessions often register before they enter their worktree.
+        here = _linked_worktree(self.bus_dir)
+        moved = here is not None and here != (me_dict["cwd"], me_dict["branch"])
+        if moved:
+            me_dict["cwd"], me_dict["branch"] = here
 
-        if needs_cursor or needs_hb:
+        if needs_cursor or needs_hb or moved:
             new_seen = max_id if needs_cursor else me_dict["last_seen_msg_id"]
 
             def _touch(conn) -> None:
                 conn.execute(
-                    "UPDATE sessions SET last_seen_msg_id = MAX(last_seen_msg_id, ?), heartbeat_at = ? WHERE id = ?",
-                    (new_seen, now, me_dict["id"]),
+                    "UPDATE sessions SET last_seen_msg_id = MAX(last_seen_msg_id, ?), heartbeat_at = ?, cwd = ?, branch = ? WHERE id = ?",
+                    (
+                        new_seen,
+                        now,
+                        me_dict["cwd"],
+                        me_dict["branch"],
+                        me_dict["id"],
+                    ),
                 )
 
             self._run_write(_touch)
@@ -3242,6 +3599,14 @@ class AgentBus:
                 """,
                 (cutoff,),
             )
+            conn.execute(
+                """
+                DELETE FROM topics
+                WHERE deliver = 'subscribers' AND updated_at < ?
+                  AND name NOT IN (SELECT topic FROM messages)
+                """,
+                (cutoff,),
+            )
             old_sessions = conn.execute(
                 """
                 DELETE FROM sessions
@@ -3303,8 +3668,8 @@ MCP_TOOLS: list[dict] = [
     },
     {
         "name": "bus_send",
-        "description": "Send message to peer, '#topic', or 'all' (reply_to auto-acks; wait_seconds blocks for reply). "
-        "If a peer's role is 'coordinator', send to it anything for peers that share no topic with you.",
+        "description": "Send message to '#topic', peer, or 'all' (reply_to auto-acks; wait_seconds blocks for reply). "
+        "bus_register returns topic_rules: post to the topic that fits before messaging a peer.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3924,6 +4289,9 @@ def _print_sync(snap: dict, *, as_json: bool, show_ok: bool = False) -> None:
             f" {' '.join('#' + t for t in me['topics'])}" if me.get("topics") else ""
         )
         print(f"ok {me['name']} ({me['id']}){topics}")
+        if snap.get("topic_rules"):
+            print("topics:")
+            _print_topics(snap["topic_rules"])
     peers = snap["peers"]
     claims = snap["claims"]
     notes = snap["notes"]
@@ -3965,6 +4333,30 @@ def _print_sync(snap: dict, *, as_json: bool, show_ok: bool = False) -> None:
             viewer_name=me["name"],
             has_more=bool(snap.get("has_more_unread")),
         )
+
+
+def _print_topics(rows: list[dict]) -> None:
+    for t in rows:
+        rules = f"delivered to {t['deliver']}"
+        if t["post"] != "everyone":
+            rules += f", only {t['post']} may post"
+        if t["max_chars"]:
+            rules += f", max {t['max_chars']} chars"
+        print(f"  #{t['name']} ({rules}) — {t['purpose']}")
+
+
+def _print_worktrees(rows: list[dict]) -> None:
+    now_s = time.time()
+    for w in sorted(rows, key=lambda w: not w["sessions"]):
+        gone = " (folder missing)" if not w["exists"] else ""
+        print(f"{w['path']} [{w['branch'] or 'detached'}]{gone}")
+        for s in w["sessions"]:
+            summary = f" — {s['summary']}" if s["summary"] else ""
+            print(
+                f"  {s['name']} {s['status']} {_age_str(s['heartbeat_at'], now_s)}{summary}"
+            )
+        if not w["sessions"]:
+            print("  (no live session)")
 
 
 def _print_sessions(sessions: list[dict], *, as_json: bool) -> None:
@@ -4096,6 +4488,22 @@ def build_parser():
     tp = sub.add_parser("topic", help="Show messages posted to a topic channel")
     tp.add_argument("topic_name")
     tp.add_argument("--limit", type=int, default=30)
+    tp.add_argument(
+        "--open", dest="open_only", action="store_true", help="Only unanswered requests"
+    )
+
+    tr = sub.add_parser("topics", help="List topics and their rules, or change them")
+    tr.add_argument("action", nargs="?", choices=("ls", "init", "set", "rm"))
+    tr.add_argument("topic_name", nargs="?")
+    tr.add_argument("--as", dest="me", default=None)
+    tr.add_argument("--purpose", default=None)
+    tr.add_argument(
+        "--deliver", default=None, help="everyone, subscribers, or roles (a,b)"
+    )
+    tr.add_argument("--post", default=None, help="everyone, or roles (a,b)")
+    tr.add_argument("--max-chars", type=int, default=None)
+
+    sub.add_parser("worktrees", help="List git worktrees and who works in each")
 
     lg = sub.add_parser("log", help="Show recent messages across all sessions")
     lg.add_argument("--limit", type=int, default=15)
@@ -4355,7 +4763,27 @@ _CMD_SPECS: dict[str, tuple[dict[str, tuple[str, str]], dict[str, object]]] = {
     ),
     "ack": ({"--as": ("me", "str")}, {"me": None}),
     "thread": ({}, {}),
-    "topic": ({"--limit": ("limit", "int")}, {"limit": 30}),
+    "topic": (
+        {"--limit": ("limit", "int"), "--open": ("open_only", "bool")},
+        {"limit": 30, "open_only": False},
+    ),
+    "topics": (
+        {
+            "--as": ("me", "str"),
+            "--purpose": ("purpose", "str"),
+            "--deliver": ("deliver", "str"),
+            "--post": ("post", "str"),
+            "--max-chars": ("max_chars", "int"),
+        },
+        {
+            "me": None,
+            "purpose": None,
+            "deliver": None,
+            "post": None,
+            "max_chars": None,
+        },
+    ),
+    "worktrees": ({}, {}),
     "log": (
         {
             "--limit": ("limit", "int"),
@@ -4670,6 +5098,15 @@ def _parse_fast(tokens: list[str]) -> _FastArgs:
         if len(positionals) != 1:
             raise _CliUsageError("topic requires <topic_name>")
         vals["topic_name"] = positionals[0]
+    elif cmd == "topics":
+        action = positionals[0] if positionals else "ls"
+        want = {"ls": 0, "init": 0, "set": 1, "rm": 1}.get(action)
+        if want is None:
+            raise _CliUsageError("topics takes ls, init, set <name> or rm <name>")
+        if len(positionals[1:]) != want:
+            raise _CliUsageError(f"topics {action} takes {want} topic name(s)")
+        vals["action"] = action
+        vals["topic_name"] = positionals[1] if want else None
     elif cmd == "log":
         if vals["kind"] is not None and vals["kind"] not in VALID_KINDS:
             raise _CliUsageError(f"invalid --kind {vals['kind']!r}")
@@ -5088,8 +5525,44 @@ def main(argv: list[str] | None = None) -> int:
 
             if args.cmd == "topic":
                 _print_messages(
-                    bus.get_topic(args.topic_name, limit=args.limit), as_json=args.json
+                    bus.get_topic(
+                        args.topic_name, limit=args.limit, open_only=args.open_only
+                    ),
+                    as_json=args.json,
                 )
+                return 0
+
+            if args.cmd == "topics":
+                if args.action == "init":
+                    bus.topics_init(session_ref=_require_me(args.me))
+                elif args.action == "set":
+                    bus.topic_set(
+                        session_ref=_require_me(args.me),
+                        name=args.topic_name,
+                        purpose=args.purpose,
+                        deliver=args.deliver,
+                        post=args.post,
+                        max_chars=args.max_chars,
+                    )
+                elif args.action == "rm":
+                    bus.topic_remove(
+                        session_ref=_require_me(args.me), name=args.topic_name
+                    )
+                rows = bus.list_topics()
+                if args.json:
+                    print(_dump_json(rows))
+                elif rows:
+                    _print_topics(rows)
+                else:
+                    print("(none)")
+                return 0
+
+            if args.cmd == "worktrees":
+                trees = bus.list_worktrees()
+                if args.json:
+                    print(_dump_json(trees))
+                else:
+                    _print_worktrees(trees)
                 return 0
 
             if args.cmd == "log":

@@ -136,7 +136,7 @@ aside {
   border-top-left-radius: 14px;
   overflow: hidden;
 }
-nav { display: flex; gap: 22px; padding: 10px 18px 0; }
+nav { display: flex; gap: 4px 18px; flex-wrap: wrap; padding: 10px 18px 0; }
 nav button {
   padding: 4px 0 6px;
   border: 0;
@@ -253,6 +253,18 @@ footer {
 .stop.blocked { border-color: var(--blocker); background: linear-gradient(var(--blocker), var(--blocker)) center / 100% 3px no-repeat var(--raised); }
 .stop.past { width: 7px; height: 7px; border: 0; background: var(--quiet); }
 .claim { width: 7px; height: 7px; background: var(--ink); }
+.topic, .open { width: 26px; height: 15px; border: 3px solid var(--ink); border-radius: 8px; background: var(--raised); }
+.open {
+  display: grid;
+  place-items: center;
+  border-color: var(--request);
+  background: var(--request);
+  color: var(--on-kind);
+  font-size: 11px;
+  font-style: normal;
+  font-weight: 700;
+  line-height: 1;
+}
 
 @media (max-width: 820px) {
   body { height: auto; min-height: 100dvh; display: block; }
