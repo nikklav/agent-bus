@@ -177,6 +177,19 @@ def test_manifests_and_marketplaces_are_valid() -> None:
 
 
 @_REPO_ONLY
+def test_coordinator_rules_are_the_same_in_every_skill() -> None:
+    def section(path: Path) -> str:
+        text = path.read_text(encoding="utf-8")
+        return text.split("## If a coordinator is on the bus\n")[1].split("\n## ")[0]
+
+    source = section(REPO_ROOT / "skills" / "agent-bus" / "SKILL.md")
+    copies = sorted(PLUGINS_DIR.glob("*/skills/agent-bus/SKILL.md"))
+    assert len(copies) == 5
+    for copy in copies:
+        assert section(copy) == source, copy
+
+
+@_REPO_ONLY
 @pytest.mark.parametrize(
     "client", ["antigravity", "claude-code", "codex", "cursor", "gemini-cli"]
 )
@@ -687,6 +700,23 @@ def test_claude_code_hook_lifecycle(tmp_path: Path) -> None:
     )
     assert ss["hookSpecificOutput"]["hookEventName"] == "SessionStart"
     assert "agy-ui" in ss["hookSpecificOutput"]["additionalContext"]
+    assert "Coordinator:" not in ss["hookSpecificOutput"]["additionalContext"]
+
+    # The coordinator is named even when newer peers push it off the peer list.
+    _run_cli(
+        cli,
+        repo,
+        *("register", "--name", "lead", "--provider", "codex"),
+        *("--role", "Coordinator"),
+    )
+    for i in range(8):
+        _run_cli(cli, repo, "register", "--name", f"peer-{i}", "--provider", "codex")
+    ss = json.loads(
+        _run_hook(
+            hook, {**base, "hook_event_name": "SessionStart"}, cwd=repo, env_extra=env
+        ).stdout
+    )
+    assert "Coordinator: lead." in ss["hookSpecificOutput"]["additionalContext"]
 
     _run_cli(cli, repo, "register", "--name", "claude-api", "--provider", "claude-code")
     _run_hook(

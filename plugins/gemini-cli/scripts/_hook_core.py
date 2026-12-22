@@ -755,6 +755,14 @@ def session_start_summary(
             peer_strs.append(f"{p['name']} ({p['provider']}, {p['status']}{summ})")
         extra = f" (+{len(peers) - 8} more)" if len(peers) > 8 else ""
         lines.append(f"Active peers: {', '.join(peer_strs)}{extra}")
+        coordinators = [
+            p["name"] for p in peers if p["role"].strip().lower() == "coordinator"
+        ]
+        if coordinators:
+            lines.append(
+                f"Coordinator: {', '.join(coordinators)}. Send it anything for peers "
+                "that share no #topic with you; message only your own cluster directly."
+            )
     if claims:
         claim_strs = [f"{c['resource']} ({c['holder_name']})" for c in claims[:8]]
         extra = f" (+{len(claims) - 8} more)" if len(claims) > 8 else ""
