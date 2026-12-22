@@ -127,6 +127,8 @@ def main() -> int:
             if not payload.get("agent_id"):
                 core.record_model(
                     payload.get("model"),
+                    effort=payload.get("effort") or payload.get("reasoning_effort"),
+                    transcript_path=payload.get("transcript_path"),
                     cwd=cwd,
                     st_path=_state_path(payload),
                     cli_path=cli_path,

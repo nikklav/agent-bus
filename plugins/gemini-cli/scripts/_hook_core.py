@@ -725,27 +725,147 @@ def record_post_tool_actions(
         save_state(st_path, state)
 
 
+_TRANSCRIPT_TAIL_BYTES = 262_144  # 256 KiB
+
+
+def _effort_str(effort: object) -> str:
+    if isinstance(effort, dict):
+        effort = effort.get("level") or effort.get("effort")
+    if isinstance(effort, str):
+        return effort.strip()
+    return ""
+
+
+def format_model(model: object, effort: object = None) -> str:
+    """Combine a model identifier with its thinking/reasoning effort without duplicating."""
+    if not isinstance(model, str) or not model.strip():
+        return ""
+    base = model.strip()
+    eff = _effort_str(effort)
+    if not eff:
+        return base
+    bl, el = base.lower(), eff.lower()
+    if (
+        bl.endswith(f"-{el}")
+        or bl.endswith(f"/{el}")
+        or bl.endswith(f" ({el})")
+        or bl.endswith(f" {el}")
+    ):
+        return base
+    return f"{base}-{eff}"
+
+
+def read_transcript_model_effort(
+    transcript_path: object,
+) -> tuple[str | None, str | None]:
+    """Read the latest model and thinking effort from the tail of a JSONL transcript."""
+    if not isinstance(transcript_path, str) or not transcript_path.strip():
+        return None, None
+    path = transcript_path.strip()
+    try:
+        size = os.path.getsize(path)
+        if size <= 0:
+            return None, None
+        start = max(0, size - _TRANSCRIPT_TAIL_BYTES)
+        with open(path, "rb") as fh:
+            if start:
+                fh.seek(start)
+            chunk = fh.read()
+    except OSError:
+        return None, None
+    lines = chunk.splitlines()
+    if start and lines:
+        lines = lines[1:]  # drop partial leading line
+    for raw_line in reversed(lines):
+        if not raw_line.strip():
+            continue
+        try:
+            obj = json.loads(raw_line)
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(obj, dict) or obj.get("isSidechain"):
+            continue
+        t = obj.get("type")
+        if t == "assistant":
+            msg = obj.get("message")
+            m = (
+                (msg.get("model") if isinstance(msg, dict) else None)
+                or obj.get("requestedModel")
+            )
+            model_str = m.strip() if isinstance(m, str) and m.strip() else None
+            eff_str = _effort_str(obj.get("perTurnEffort") or obj.get("effort")) or None
+            if model_str or eff_str:
+                return model_str, eff_str
+            continue
+        if t == "turn_context":
+            p = obj.get("payload")
+            if isinstance(p, dict):
+                m = p.get("model")
+                model_str = m.strip() if isinstance(m, str) and m.strip() else None
+                eff_str = (
+                    _effort_str(p.get("effort") or p.get("reasoning_effort")) or None
+                )
+                if model_str or eff_str:
+                    return model_str, eff_str
+            continue
+        m = obj.get("model")
+        if isinstance(m, str) and m.strip():
+            eff_str = (
+                _effort_str(obj.get("effort") or obj.get("reasoning_effort")) or None
+            )
+            return m.strip(), eff_str
+    return None, None
+
+
+def _same_model_base(a: str, b: str) -> bool:
+    return a.split("[", 1)[0].strip().lower() == b.split("[", 1)[0].strip().lower()
+
+
 def record_model(
     model: object,
     *,
+    effort: object = None,
+    fallback_effort: object = None,
+    transcript_path: object = None,
     cwd: str | None,
+    workspace_paths: list[str] | None = None,
     st_path: str | None,
     cli_path: str | None = None,
 ) -> None:
-    """Keep the session's model on the bus current; opens the bus only on a change."""
-    if not isinstance(model, str) or not model.strip():
+    """Keep the session's model and effort on the bus current; opens the bus only on a change."""
+    model_str = model.strip() if isinstance(model, str) and model.strip() else ""
+    effort_str = _effort_str(effort)
+    if not model_str and not transcript_path:
         return
-    _, _, bus_dir = resolve_paths(cwd, None)
+    _, _, bus_dir = resolve_paths(cwd, workspace_paths)
     if not bus_dir or not os.path.isfile(os.path.join(bus_dir, "bus.db")):
         return
     state = load_state(st_path)
     me = get_session_handle(state, bus_dir)
-    seen = [bus_dir, me, model]
-    if not me or state.get("model") == seen:
+    if not me:
+        return
+    transcript_matched = False
+    if (not model_str or not effort_str) and transcript_path:
+        t_model, t_effort = read_transcript_model_effort(transcript_path)
+        if not model_str and t_model:
+            model_str = t_model
+        if t_model and model_str and _same_model_base(t_model, model_str):
+            transcript_matched = True
+            if not effort_str and t_effort:
+                effort_str = t_effort
+        elif not effort_str and t_effort and not t_model:
+            effort_str = t_effort
+    if not effort_str and not transcript_matched:
+        effort_str = _effort_str(fallback_effort)
+    label = format_model(model_str, effort_str)
+    if not label:
+        return
+    seen = [bus_dir, me, label]
+    if state.get("model") == seen:
         return
     cli = load_cli(cli_path)
     with cli.AgentBus(bus_dir, busy_timeout_ms=_HOOK_BUSY_TIMEOUT_MS) as bus:
-        bus.set_model(session_ref=me, model=model.strip())
+        bus.set_model(session_ref=me, model=label)
     state["model"] = seen
     save_state(st_path, state)
 

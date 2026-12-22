@@ -95,14 +95,23 @@ def main() -> int:
             return _emit({"decision": "allow"})
 
         if event == "AfterTool":
+            st_path = _state_path(payload)
             if not _tool_failed(payload):
                 cmd = core.extract_command_string(payload.get("tool_input"))
                 core.record_post_tool_actions(
                     cmd,
                     cwd=cwd,
                     workspace_paths=None,
-                    st_path=_state_path(payload),
+                    st_path=st_path,
                 )
+            core.record_model(
+                payload.get("model"),
+                effort=payload.get("effort") or payload.get("reasoning_effort"),
+                transcript_path=payload.get("transcript_path"),
+                cwd=cwd,
+                st_path=st_path,
+                cli_path=cli_path,
+            )
             return _emit({})
 
         return _emit({})

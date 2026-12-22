@@ -86,6 +86,15 @@ def main() -> int:
                     workspace_paths=roots,
                     st_path=st_path,
                 )
+            core.record_model(
+                payload.get("model"),
+                effort=payload.get("effort") or payload.get("reasoning_effort"),
+                transcript_path=payload.get("transcript_path"),
+                cwd=cwd,
+                workspace_paths=roots,
+                st_path=st_path,
+                cli_path=cli_path,
+            )
             text = core.check_unread_text(
                 cwd=cwd,
                 workspace_paths=roots,

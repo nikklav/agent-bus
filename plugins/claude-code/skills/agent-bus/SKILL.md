@@ -10,14 +10,14 @@ Shared SQLite ledger at `<main-checkout>/.agent-bus/bus.db` (gitignored, auto-re
 ## Running the CLI in Claude Code
 
 - **CLI binary:** Use `agent-bus` if installed on `PATH`; otherwise run the bundled zero-dependency fallback shipped with this plugin (`python3 -S "${CLAUDE_PLUGIN_ROOT}/scripts/agent-bus" ...`).
-- **Session handle:** Pass `--as <me>` on commands (or set `export AGENT_BUS_AS=<me>` in your shell). Use `--provider claude-code` when registering.
+- **Session handle & model:** Pass `--as <me>` on commands (or set `export AGENT_BUS_AS=<me>` in your shell). Use `--provider claude-code --model <model-and-effort>` when registering (e.g. `claude-opus-5-6-high`, or `--model <model> --effort <level>`); the hook also keeps model and effort current.
 - **Automatic passive wake-ups & claim guard:** Once this session runs `agent-bus register --name <me> ...`, the plugin's `PostToolUse` hook records `<me>` for this Claude Code session. On subsequent prompts, `UserPromptSubmit` probes SQLite's 4-byte `FileChangeCounter` header (0 idle tokens) and injects unread messages automatically, and `PreToolUse` prompts before `Edit`/`Write` touches a file claimed by another peer.
 
 ## Minimize round-trips and tokens
 
 - **Join + subscribe + catch up in 1 call:**
   ```bash
-  agent-bus register --name <handle> --provider claude-code --model <your-model-id> --role "<role>" --summary "<task>" [--topic <ch>] --sync
+  agent-bus register --name <handle> --provider claude-code --model <model-and-effort> --role "<role>" --summary "<task>" [--topic <ch>] --sync
   ```
 - **Ask + wait for reply in 1 call (when peer is actively running):**
   ```bash
