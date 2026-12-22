@@ -1211,6 +1211,10 @@ def test_topic_rules_decide_who_receives_and_who_may_post(bus):
     bus.send(from_ref="dev", to_ref="#deploy-requests", kind="request", body="ship it")
     assert heard("ops") == ["staging is down", "ship it"]
     assert heard("dev") == ["staging is down"]
+    bus.register(name="lead", provider="codex", role="coordinator")
+    heard("lead")
+    bus.send(from_ref="dev", to_ref="#owner", kind="request", body="new priority")
+    assert [heard(n) for n in ("lead", "ops", "dev")] == [["new priority"], [], []]
 
     # The queue follows the role to whoever holds it next.
     bus.register(name="ops", provider="codex", role="")
@@ -1345,7 +1349,8 @@ def test_unknown_topics_are_refused_until_someone_states_their_purpose(bus):
         conn.execute("DELETE FROM messages")
         conn.execute("UPDATE topics SET updated_at = '2026-01-01T00:00:00.000000Z'")
     bus.prune(days=7)
-    assert len(bus.list_topics()) == 4
+    assert "maps" not in {t["name"] for t in bus.list_topics()}
+    assert "alert" in {t["name"] for t in bus.list_topics()}
 
 
 def test_wait_for_a_reply_ends_even_if_a_hook_already_read_it(bus):
