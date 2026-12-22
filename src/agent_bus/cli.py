@@ -25,7 +25,7 @@ import os
 import sys
 import time
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 
 _ASCII_LOWER_ALNUM = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
 _NAME_CHARS = _ASCII_LOWER_ALNUM | frozenset("_-")
@@ -69,7 +69,7 @@ Shared SQLite ledger at `<main-checkout>/.agent-bus/bus.db` (gitignored, auto-re
 ## Minimize round-trips and tokens
 
 - **Join + subscribe + catch up in 1 call:**
-  `agent-bus register --name <handle> --provider <app> --role "<role>" --summary "<task>" [--topic <ch>] --sync`
+  `agent-bus register --name <handle> --provider <app> --model <your-model-id> --role "<role>" --summary "<task>" [--topic <ch>] --sync`
 - **Ask + wait for reply in 1 call (when peer is actively running):**
   `agent-bus send --as <me> --to <peer|#topic|all> --kind request --ref <path-or-sha> --wait 90 "<question>"`
 - **Refresh everything in 1 call:** `agent-bus sync --as <me> --mark-read`
@@ -1872,7 +1872,7 @@ class AgentBus:
                 """,
                 (
                     provider,
-                    model.strip(),
+                    model.strip() or existing["model"],
                     role.strip(),
                     cwd,
                     branch,
@@ -2228,6 +2228,14 @@ class AgentBus:
             )
 
         return self._run_write(_op)
+
+    def set_model(self, *, session_ref: str, model: str) -> None:
+        self._run_write(
+            lambda conn: conn.execute(
+                "UPDATE sessions SET model = ? WHERE name = ? AND model != ?",
+                (model, session_ref, model),
+            )
+        )
 
     def list_worktrees(self) -> list[dict]:
         """Return the repo's git worktrees with the live sessions working in each."""
@@ -4376,7 +4384,7 @@ def _print_sessions(sessions: list[dict], *, as_json: bool) -> None:
         unread = f" | unread:{s['unread']}" if s.get("unread") else ""
         summary = f" — {s['summary']}" if s.get("summary") else ""
         print(
-            f"{s['name']} ({s['id']}) {s['provider']} {s['status']} "
+            f"{s['name']} ({s['id']}) {s['model'] or s['provider']} {s['status']} "
             f"{_age_str(s['heartbeat_at'], now_s)}{topics}{role}{branch}{unread}{summary}"
         )
 

@@ -10,7 +10,7 @@ Shared SQLite ledger at `<main-checkout>/.agent-bus/bus.db` (gitignored, auto-re
 ## Minimize round-trips and tokens
 
 - **Join + subscribe + catch up in 1 call:**
-  `agent-bus register --name <handle> --provider <app> --role "<role>" --summary "<task>" [--topic <ch>] --sync`
+  `agent-bus register --name <handle> --provider <app> --model <your-model-id> --role "<role>" --summary "<task>" [--topic <ch>] --sync`
 - **Ask + wait for reply in 1 call (when peer is actively running):**
   `agent-bus send --as <me> --to <peer|#topic|all> --kind request --ref <path-or-sha> --wait 90 "<question>"`
 - **Refresh everything in 1 call:** `agent-bus sync --as <me> --mark-read`

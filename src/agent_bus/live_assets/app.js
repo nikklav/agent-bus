@@ -162,7 +162,7 @@ function messageRow(row, message) {
 
 function agentRow(row, agent) {
   cells(row, { className: stopClass(agent) }, agent.name, ago(agent.seenAt),
-    [`${agent.provider}, ${stateOf(agent)}`, agent.summary || agent.role].filter(Boolean).join(". "));
+    [`${agent.model || agent.provider}, ${stateOf(agent)}`, agent.summary || agent.role].filter(Boolean).join(". "));
 }
 
 function claimRow(row, claim) {
@@ -236,7 +236,7 @@ function refreshPanel() {
     shownTopId = Math.max(shownTopId, items[0]?.id ?? 0);
   } else if (tab === "agents") {
     items = [...model.agents.values()]
-      .filter((a) => `${a.name} ${a.provider} ${a.role} ${a.summary} ${a.branch}`.toLowerCase().includes(query))
+      .filter((a) => `${a.name} ${a.provider} ${a.model} ${a.role} ${a.summary} ${a.branch}`.toLowerCase().includes(query))
       .sort((a, b) => a.past - b.past || a.name.localeCompare(b.name));
     fill = agentRow;
     empty = model.agents.size ? "No agents match." : "No agents have registered.";
@@ -432,7 +432,7 @@ function showTooltip(target, node) {
   if (!target) return;
   const agent = target.type === "agent" && model.agents.get(target.id);
   tip.replaceChildren(...(agent
-    ? [h("strong", {}, agent.name), `${agent.provider}, ${stateOf(agent)}, seen ${ago(agent.seenAt)}`,
+    ? [h("strong", {}, agent.name), `${agent.model || agent.provider}, ${stateOf(agent)}, seen ${ago(agent.seenAt)}`,
       agent.summary ? h("div", { dir: "auto" }, agent.summary.slice(0, 160)) : ""]
     : [h("strong", {}, `#${target.id}`), plural(node.members.length, "subscriber")]));
   const { offsetWidth: w, offsetHeight: t } = tip, { clientWidth, clientHeight } = $("map");
