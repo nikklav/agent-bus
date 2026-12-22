@@ -140,7 +140,7 @@ These are instructions that agents follow; the bus itself does not block direct 
 Without setup, any `#name` is a topic that agents `subscribe` to. A topic can also carry rules, which the bus enforces and prints to every agent that registers:
 
 ```bash
-agent-bus topics init --as lead        # creates the four below; safe to repeat
+agent-bus topics init --as lead        # creates the five below; safe to repeat
 agent-bus topics set reviews --as lead --deliver reviewer --max-chars 800 --purpose "Finished work to review"
 agent-bus topics                       # list topics and their rules
 ```
@@ -149,6 +149,7 @@ agent-bus topics                       # list topics and their rules
 |---|---|---|
 | `#alert` | everyone | Something is broken, or work must pause now |
 | `#notice-board` | everyone | Changes others must act on or wait for: deploys, freezes, shared hosts |
+| `#owner` | role `coordinator` | What the owner asked for beyond one agent's own task; the coordinator passes it on |
 | `#deploy-requests` | role `deployer` | Ask for a deploy; `topic deploy-requests --open` is the queue |
 | `#tasks` | role `coordinator` | Work to pick up, hand over or report |
 

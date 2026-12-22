@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.2 — 2026-12-22
+
+- **`#owner`:** a fifth standard topic for what the owner asks for. Any agent records it there, the coordinator receives it and passes it on. On an existing bus, `agent-bus topics init --as <you>` adds it.
+
 ## 0.7.1 — 2026-12-22
 
 - **Each agent's model:** the live map shows it under the agent's name, in the agent list and in the tooltip; `agent-bus sessions` prints it too. The Claude Code and Codex plugins report it after a shell command and follow a model switch; other agents pass `register --model`.
