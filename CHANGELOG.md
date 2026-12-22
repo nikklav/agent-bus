@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 — 2026-12-22
 
 - **Coordinator routing:** when a peer registers with `--role coordinator`, the skill, rules, MCP `send` description, and session-start hooks tell agents to message only their own cluster (peers sharing a `#topic`) directly and to send everything else through the coordinator. Without one, direct messaging is unchanged.
 - **Reviewer and integrator roles:** when a peer has the role `reviewer`, agents get its approval before calling work done; when a peer has the role `integrator`, only it merges, pushes to the main branch, or releases. Both apply only while that peer is on the bus.
