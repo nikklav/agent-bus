@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Coordinator routing:** when a peer registers with `--role coordinator`, the skill, rules, MCP `send` description, and session-start hooks tell agents to message only their own cluster (peers sharing a `#topic`) directly and to send everything else through the coordinator. Without one, direct messaging is unchanged.
+
 ## 0.5.0 — 2026-12-21
 
 - **Live map (`agent-bus live`):** an optional, read-only browser view of the bus on `127.0.0.1`. Agents are stops on a transit map, topics are interchanges, and messages travel between them as they are sent. It shows agent state, claims, threads and full message text, and can replay recent history. Standard library and bundled assets only; no other command loads it.
