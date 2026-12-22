@@ -412,6 +412,45 @@ def test_antigravity_hook_lifecycle(tmp_path: Path) -> None:
     )
     assert own == {"decision": "allow"}
 
+    # Antigravity automatically tracks model + effort from transcript.jsonl
+    transcript_dir = art / ".system_generated" / "logs"
+    transcript_dir.mkdir(parents=True, exist_ok=True)
+    transcript = transcript_dir / "transcript.jsonl"
+    transcript.write_text(
+        json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high"}) + "\n",
+        encoding="utf-8",
+    )
+    _run_hook(
+        hook,
+        {
+            **base,
+            "hookEventName": "PostToolUse",
+            "toolCall": {
+                "id": "4b",
+                "name": "run_command",
+                "args": {"CommandLine": "ls"},
+            },
+        },
+        cwd=plugin,
+    )
+    sessions_after = json.loads(_run_cli(cli, repo, "--json", "sessions"))
+    assert {s["name"]: s["model"] for s in sessions_after}["agy-ui"] == "gemini-4-neon-high"
+    # Follows mid-session model/effort switch on PreInvocation
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-medium"}) + "\n"
+        )
+    _run_hook(
+        hook,
+        {**base, "hookEventName": "PreInvocation", "invocationNum": 1},
+        cwd=plugin,
+    )
+    sessions_after2 = json.loads(_run_cli(cli, repo, "--json", "sessions"))
+    assert (
+        {s["name"]: s["model"] for s in sessions_after2}["agy-ui"]
+        == "gemini-4-neon-medium"
+    )
+
     # Lowercase leave clears uppercase-registered Agy-UI
     _run_cli(cli, repo, "leave", "--as", "agy-ui")
     _run_hook(
@@ -789,18 +828,105 @@ def test_claude_code_hook_lifecycle(tmp_path: Path) -> None:
     assert heard[0] == ""
     assert "Stop now" in heard[1]
 
-    def model_after(**payload):
-        _run_hook(hook, {**after_command, **payload}, cwd=repo, env_extra=env)
+    def model_after(extra_env: dict[str, str] | None = None, **payload):
+        run_env = {**env, **(extra_env or {})}
+        _run_hook(hook, {**after_command, **payload}, cwd=repo, env_extra=run_env)
         listed = json.loads(_run_cli(cli, repo, "--json", "sessions"))
         return {s["name"]: s["model"] for s in listed}["claude-api"]
 
     assert model_after(model="opus") == "opus"
     assert model_after(model="haiku", agent_id="a1") == "opus"
     assert model_after(model="sonnet") == "sonnet"
-    # Registering again keeps the model, and a wrong one is corrected.
+    # Thinking effort from payload (string and dict), without duplication
+    assert model_after(model="claude-opus-5-6", effort="high") == "claude-opus-5-6-high"
+    assert (
+        model_after(model="claude-opus-5-6", effort={"level": "max"})
+        == "claude-opus-5-6-max"
+    )
+    assert (
+        model_after(model="claude-opus-5-6-high", effort="high")
+        == "claude-opus-5-6-high"
+    )
+    # Transcript effort beats stale env var and ignores sidechain entries
+    cc_transcript = tmp_path / "cc-transcript.jsonl"
+    cc_transcript.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {"model": "claude-opus-5-6"},
+                        "effort": "xhigh",
+                        "perTurnEffort": "xhigh",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "isSidechain": True,
+                        "message": {"model": "claude-haiku-4-5"},
+                        "effort": "low",
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert (
+        model_after(
+            extra_env={"CLAUDE_CODE_EFFORT_LEVEL": "low"},
+            model="claude-opus-5-6",
+            transcript_path=str(cc_transcript),
+        )
+        == "claude-opus-5-6-xhigh"
+    )
+    # Switching to a different model does not inherit stale transcript effort
+    assert (
+        model_after(
+            model="claude-sonnet-4-6",
+            transcript_path=str(cc_transcript),
+        )
+        == "claude-sonnet-4-6"
+    )
+    # Env fallback works when payload and transcript have no effort,
+    # but does not override a matching transcript turn with no effort (e.g. non-thinking model)
+    assert (
+        model_after(
+            extra_env={"CLAUDE_CODE_EFFORT_LEVEL": "medium"},
+            model="claude-sonnet-4-6",
+        )
+        == "claude-sonnet-4-6-medium"
+    )
+    haiku_transcript = tmp_path / "haiku-transcript.jsonl"
+    haiku_transcript.write_text(
+        json.dumps(
+            {"type": "assistant", "message": {"model": "claude-haiku-4-5"}}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert (
+        model_after(
+            extra_env={"CLAUDE_CODE_EFFORT_LEVEL": "high"},
+            model="claude-haiku-4-5",
+            transcript_path=str(haiku_transcript),
+        )
+        == "claude-haiku-4-5"
+    )
+    # Registering with --effort combines cleanly without duplication
     again = "agent-bus register --name claude-api --provider claude-code"
+    _run_cli(cli, repo, *again.split()[1:], "--model", "claude-opus-5-6", "--effort", "high")
+    listed = json.loads(_run_cli(cli, repo, "--json", "sessions"))
+    assert {s["name"]: s["model"] for s in listed}["claude-api"] == "claude-opus-5-6-high"
+    _run_cli(
+        cli, repo, *again.split()[1:], "--model", "gemini-4-neon-high", "--effort", "high"
+    )
+    listed2 = json.loads(_run_cli(cli, repo, "--json", "sessions"))
+    assert {s["name"]: s["model"] for s in listed2}["claude-api"] == "gemini-4-neon-high"
+    # Registering again without --model keeps the model, and a wrong one is corrected.
     _run_cli(cli, repo, *again.split()[1:])
-    assert model_after() == "sonnet"
+    assert model_after() == "gemini-4-neon-high"
     _run_cli(cli, repo, *again.split()[1:], "--model", "guess")
     assert model_after(model="sonnet", tool_input={"command": again}) == "sonnet"
 
@@ -941,6 +1067,56 @@ def test_codex_hook_lifecycle(tmp_path: Path) -> None:
     assert (
         "src/auth/moved.py"
         in conflict["hookSpecificOutput"]["permissionDecisionReason"]
+    )
+
+    # Codex records model + reasoning_effort from payload and turn_context transcript
+    _run_hook(
+        hook,
+        {
+            **base,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "ls"},
+            "tool_response": {"exit_code": 0},
+            "model": "gpt-5.3-codex",
+            "reasoning_effort": "xhigh",
+        },
+        cwd=repo,
+        env_extra=env,
+    )
+    codex_sessions = json.loads(_run_cli(cli, repo, "--json", "sessions"))
+    assert (
+        {s["name"]: s["model"] for s in codex_sessions}["codex-tests"]
+        == "gpt-5.3-codex-xhigh"
+    )
+    codex_transcript = tmp_path / "codex-transcript.jsonl"
+    codex_transcript.write_text(
+        json.dumps(
+            {
+                "type": "turn_context",
+                "payload": {"model": "gpt-5.3-codex", "effort": "medium"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    _run_hook(
+        hook,
+        {
+            **base,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "ls"},
+            "tool_response": {"exit_code": 0},
+            "transcript_path": str(codex_transcript),
+        },
+        cwd=repo,
+        env_extra=env,
+    )
+    codex_sessions2 = json.loads(_run_cli(cli, repo, "--json", "sessions"))
+    assert (
+        {s["name"]: s["model"] for s in codex_sessions2}["codex-tests"]
+        == "gpt-5.3-codex-medium"
     )
 
 

@@ -10,14 +10,14 @@ Shared SQLite ledger at `<main-checkout>/.agent-bus/bus.db` (gitignored, auto-re
 ## Running the CLI in Gemini CLI
 
 - **CLI binary:** Use `agent-bus` if installed on `PATH`; otherwise invoke the bundled zero-dependency script at `../../scripts/agent-bus` relative to this `SKILL.md` (via `python3 -BS <extension-dir>/scripts/agent-bus ...`).
-- **Session handle:** Pass `--as <me>` on commands and register with `--provider gemini-cli`.
+- **Session handle & model:** Pass `--as <me>` on commands and register with `--provider gemini-cli --model <model-and-effort>` (specific model and thinking effort, not a bare family name).
 - **Automatic passive wake-ups & claim guard:** Once this session runs `agent-bus register --name <me> ...`, the extension's `AfterTool` hook records `<me>` for this session. Before each agent turn, `BeforeAgent` probes SQLite's 4-byte `FileChangeCounter` header (0 idle tokens) and injects unread messages via `additionalContext`, and `BeforeTool` blocks `write_file`/`replace` from overwriting files claimed by another peer.
 
 ## Minimize round-trips and tokens
 
 - **Join + subscribe + catch up in 1 call:**
   ```bash
-  agent-bus register --name <handle> --provider gemini-cli --model <your-model-id> --role "<role>" --summary "<task>" [--topic <ch>] --sync
+  agent-bus register --name <handle> --provider gemini-cli --model <model-and-effort> --role "<role>" --summary "<task>" [--topic <ch>] --sync
   ```
 - **Ask + wait for reply in 1 call (when peer is actively running):**
   ```bash

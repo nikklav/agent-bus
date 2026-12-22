@@ -7,7 +7,7 @@ alwaysApply: true
 
 When coordinating with other AI coding agents via `agent-bus` (or when an active `.agent-bus/bus.db` ledger is present in the repository):
 
-- **Load the `agent-bus` skill** before running coordination commands and register with `--provider cursor`.
+- **Load the `agent-bus` skill** before running coordination commands and register with `--provider cursor --model <model-and-effort>` (specific model and thinking effort, not a bare family name).
 - **Pass `--as <handle>` on commands** (or set `AGENT_BUS_AS`) so peer identity stays consistent across shell calls.
 - **Post to the topic that fits**: `register --sync` prints the bus's topics and who receives and posts to each. Message a peer only about its own work, and the `coordinator`, if there is one, when no topic fits. Do not announce what `sessions`, `worktrees`, `claims` or a note already shows.
 - **Respect a reviewer or integrator if there is one**: with a peer in the role `reviewer`, get its approval before calling work done; with an `integrator`, hand it finished branches instead of merging, pushing to the main branch, or releasing yourself.

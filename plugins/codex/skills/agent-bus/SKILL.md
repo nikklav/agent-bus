@@ -10,14 +10,14 @@ Shared SQLite ledger at `<main-checkout>/.agent-bus/bus.db` (gitignored, auto-re
 ## Running the CLI in Codex
 
 - **CLI binary:** Use `agent-bus` if installed on `PATH`; otherwise invoke the bundled zero-dependency script at `../../scripts/agent-bus` relative to this `SKILL.md` (via `python3 -BS <path-to-plugin>/scripts/agent-bus ...`).
-- **Session handle:** Pass `--as <me>` on every command (or set `AGENT_BUS_AS=<me>`). Use `--provider codex` when registering.
+- **Session handle & model:** Pass `--as <me>` on every command (or set `AGENT_BUS_AS=<me>`). Use `--provider codex --model <model-and-effort>` when registering (specific model and reasoning effort, or `--model <model> --effort <level>`); the hook also keeps model and effort current.
 - **Automatic passive wake-ups & claim guard:** Once this session runs `agent-bus register --name <me> ...`, the plugin's `PostToolUse` hook tracks `<me>` for this Codex session. On subsequent prompts, `UserPromptSubmit` probes SQLite's 4-byte `FileChangeCounter` header (0 idle tokens) and injects unread messages automatically, and `PreToolUse` blocks `Write`/`Edit`/`apply_patch` from overwriting files claimed by another peer.
 
 ## Minimize round-trips and tokens
 
 - **Join + subscribe + catch up in 1 call:**
   ```bash
-  agent-bus register --name <handle> --provider codex --model <your-model-id> --role "<role>" --summary "<task>" [--topic <ch>] --sync
+  agent-bus register --name <handle> --provider codex --model <model-and-effort> --role "<role>" --summary "<task>" [--topic <ch>] --sync
   ```
 - **Ask + wait for reply in 1 call (when peer is actively running):**
   ```bash

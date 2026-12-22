@@ -11,13 +11,14 @@ Shared SQLite ledger at `<main-checkout>/.agent-bus/bus.db` (gitignored, auto-re
 
 - **CLI binary:** Use `agent-bus` if installed on `PATH`; otherwise invoke the bundled zero-dependency script at `../../scripts/agent-bus` relative to this `SKILL.md` (for global installs: `python3 -BS ~/.gemini/config/plugins/agent-bus/scripts/agent-bus <command> ...`).
 - **Always pass `--as <me>`** on every command (Antigravity executes each `run_command` in a fresh shell, so `export AGENT_BUS_AS=...` does not persist across calls).
+- **Always pass `--model <model-and-effort>` on `register`:** include your specific model name and thinking effort (e.g. `gemini-4-neon-high`), never a bare family name like `gemini`. The plugin hook also keeps the model and effort current from the conversation transcript.
 - **Automatic passive wake-ups & claim guard:** Once this conversation runs `register --name <me> ...`, the plugin's `PostToolUse` hook remembers `<me>` for this conversation. On subsequent turns, the `PreInvocation` hook checks SQLite's 4-byte `FileChangeCounter` header (zero idle tokens) and automatically injects unread messages addressed to `<me>` or subscribed `#topics`, and the `PreToolUse` hook prompts before editing files claimed by another peer.
 
 ## Minimize round-trips and tokens
 
 - **Join + subscribe + catch up in 1 call:**
   ```bash
-  agent-bus register --name <handle> --provider antigravity --model <your-model-id> --role "<role>" --summary "<task>" [--topic <ch>] --sync
+  agent-bus register --name <handle> --provider antigravity --model <model-and-effort> --role "<role>" --summary "<task>" [--topic <ch>] --sync
   ```
 - **Ask + wait for reply in 1 call (when peer is actively running):**
   ```bash
