@@ -84,7 +84,7 @@ export class TransitMap {
     for (const agent of shown) this.stops.get(agent.id).agent = agent;
     this.messages = messages;
     this.rules = rules;
-    this.#setTopics(shown, subscriptions);
+    this.#setTopics(subscriptions);
     this.#paintBaseSoon();
   }
 
@@ -232,14 +232,13 @@ export class TransitMap {
     return moving;
   }
 
-  #setTopics(agents, subscriptions) {
+  #setTopics(subscriptions) {
+    // A topic is on the map while an agent on it subscribes; the Topics tab lists the rest.
     // Topics with rules are the bus's fixed structure, so they rank first.
-    const score = new Map([...this.rules.keys()].map((name) => [name, 1e6]));
-    for (const agent of agents) {
-      for (const topic of agent.topics) score.set(topic, (score.get(topic) ?? 0) + 0.01);
-    }
-    for (const message of this.messages.slice(-WORN_FROM_LAST)) {
-      if (message.topic) score.set(message.topic, (score.get(message.topic) ?? 0) + 1);
+    const score = new Map([...subscriptions].map(([name, members]) =>
+      [name, (this.rules.has(name) ? 1e6 : 0) + members.length * 0.01]));
+    for (const { topic } of this.messages.slice(-WORN_FROM_LAST)) {
+      if (score.has(topic)) score.set(topic, score.get(topic) + 1);
     }
     // Topics already on the map win ties, so interchanges do not hop around.
     const ranked = [...score.keys()].sort((a, b) =>
@@ -252,7 +251,7 @@ export class TransitMap {
     }
     for (const name of chosen) {
       if (!this.topics.has(name)) { this.topics.set(name, { id: name, nx: 0, ny: 0 }); changed = true; }
-      this.topics.get(name).members = subscriptions.get(name) ?? [];
+      this.topics.get(name).members = subscriptions.get(name);
     }
     if (changed && this.width) {
       this.#placeTopics();
