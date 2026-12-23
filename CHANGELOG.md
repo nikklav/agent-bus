@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.5 — 2026-12-23
+
+- **Requests in progress:** `agent-bus claim request:<id>` marks an unanswered request as taken. The live map shows who works on it, `topic <name> --open` prints it, a second agent cannot claim it, and answering or acknowledging the request releases the claim. No change to the bus format.
+
 ## 0.7.4 — 2026-12-23
 
 - **Fewer standard topics:** `topics init` no longer creates `#alert` and `#owner`. Urgent messages go to `#notice-board`. An existing bus keeps both until `agent-bus topics rm <name> --as <you>`.

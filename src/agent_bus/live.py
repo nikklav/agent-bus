@@ -214,9 +214,13 @@ class LiveFeed:
         for sub in self._select("SELECT session_id, topic FROM subscriptions"):
             if sub["session_id"] in agents:
                 agents[sub["session_id"]]["topics"].append(sub["topic"])
+        # A claim on an unanswered request carries the topic it was posted to.
         claims = self._select(
-            "SELECT resource, session_id, note, claimed_at, expires_at FROM claims "
-            "ORDER BY claimed_at DESC LIMIT ?",
+            "SELECT c.resource, c.session_id, c.note, c.claimed_at, c.expires_at, "
+            "m.topic FROM claims c LEFT JOIN messages m "
+            "ON c.resource LIKE 'request:%' AND m.acked_at IS NULL "
+            "AND m.id = CAST(substr(c.resource, 9) AS INTEGER) "
+            "ORDER BY c.claimed_at DESC LIMIT ?",
             (_MAX_CLAIMS,),
         )
         topics = self._read_topics()

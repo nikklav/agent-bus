@@ -1269,6 +1269,45 @@ def test_requests_stay_open_until_answered_and_warn_without_a_receiver(bus):
     assert queue() == [second["id"]]
 
 
+@pytest.mark.parametrize("answer", ["reply", "ack"])
+def test_claimed_request_is_in_progress_for_one_agent_until_answered(bus, answer):
+    for name in ("dev", "ops", "ops-2"):
+        bus.register(name=name, provider="codex", topics=["deploys"])
+    ask = bus.send(from_ref="dev", to_ref="#deploys", kind="request", body="ship")
+    note = bus.send(from_ref="dev", to_ref="#deploys", body="fyi")
+
+    def takers():
+        return {m["id"]: m["taken_by"] for m in bus.get_topic("deploys")}
+
+    bus.claim(session_ref="ops", resource=f"request: #{ask['id']}")
+    assert takers() == {ask["id"]: "ops", note["id"]: None}
+    with pytest.raises(RuntimeError, match="claimed by ops"):
+        bus.claim(session_ref="ops-2", resource=f"request:{ask['id']}")
+
+    if answer == "reply":
+        bus.send(from_ref="ops", to_ref="dev", reply_to=ask["id"], body="live")
+    else:
+        bus.ack(session_ref="ops", message_id=ask["id"])
+    assert bus.list_claims() == []
+    for closed in (ask["id"], note["id"]):
+        with pytest.raises(ValueError, match="not waiting for an answer"):
+            bus.claim(session_ref="ops-2", resource=f"request:{closed}")
+    with pytest.raises(KeyError):
+        bus.claim(session_ref="ops", resource="request:999")
+    with pytest.raises(ValueError, match="must name a message"):
+        bus.claim(session_ref="ops", resource="request:deploy")
+
+
+def test_request_claim_that_ran_out_is_no_longer_in_progress(bus):
+    bus.register(name="dev", provider="codex", topics=["deploys"])
+    bus.register(name="ops", provider="codex")
+    ask = bus.send(from_ref="dev", to_ref="#deploys", kind="request", body="ship")
+    bus.claim(session_ref="ops", resource=f"request:{ask['id']}")
+    with sqlite3.connect(bus.db_path) as conn:
+        conn.execute("UPDATE claims SET expires_at = '2026-01-01T00:00:00.000000Z'")
+    assert [m["taken_by"] for m in bus.get_topic("deploys")] == [None]
+
+
 def test_new_session_hears_recent_messages_but_not_the_whole_history(bus):
     bus.register(name="a", provider="codex")
     bus.send(from_ref="a", to_ref="all", body="last week")

@@ -153,11 +153,16 @@ function cells(row, lead, title, aside, text) {
   body.textContent = text;
 }
 
+const inProgress = (message) => {
+  const taker = model.takerOf(message);
+  return taker && `In progress: ${taker}`;
+};
+
 function messageRow(row, message) {
   cells(row, { className: "badge", kind: message.kind, text: KINDS[message.kind] },
     `${model.nameOf(message.from_session)} → ${model.targetOf(message)}`,
     `${message.acked ? "✓ " : ""}${clock(message.at)}`,
-    message.subject || message.preview);
+    [inProgress(message), message.subject || message.preview].filter(Boolean).join(". "));
 }
 
 function agentRow(row, agent) {
@@ -175,8 +180,10 @@ const audience = (who) => (who === "everyone" || who === "subscribers" ? who : `
 const agentsIn = (path) => [...model.agents.values()].filter((a) => !a.past && a.worktree === path);
 
 function topicRow(row, topic) {
-  cells(row, topic.open ? { className: "open", text: topic.open } : { className: "topic" }, `#${topic.name}`,
-    plural(topic.members, "agent"), topic.purpose || (topic.deliver ? `Delivered to ${audience(topic.deliver)}` : "No rules"));
+  const symbol = topic.open > topic.taken ? "open" : "open taken";
+  cells(row, topic.open ? { className: symbol, text: topic.open } : { className: "topic" }, `#${topic.name}`,
+    topic.progress || plural(topic.members, "agent"),
+    topic.purpose || (topic.deliver ? `Delivered to ${audience(topic.deliver)}` : "No rules"));
 }
 
 function worktreeRow(row, tree) {
@@ -332,7 +339,8 @@ function showFocus() {
       rules ? h("p", { className: "soft" }, `Delivered to ${audience(rules.deliver)}. ${
         rules.post === "everyone" ? "Everyone" : `Only ${audience(rules.post)}`} may post${
         rules.max_chars ? `, up to ${rules.max_chars} characters` : ""}.`) : "",
-      rules?.open ? h("p", {}, h("strong", {}, `${plural(rules.open, "request")} waiting for an answer`)) : "",
+      rules?.open ? h("p", {}, h("strong", {}, `${plural(rules.open, "request")} waiting for an answer`),
+        rules.progress ? `, ${rules.progress}` : "") : "",
       members.length
         ? h("p", { className: "tags" }, ...members.slice(0, 40).map((a) => link("agent", a.id, a.name)),
           members.length > 40 ? `and ${members.length - 40} more` : "")
@@ -392,7 +400,8 @@ async function openMessage(id) {
     h("div", { className: "kind-line" }, badge(message.kind),
       h("span", {}, message.kind),
       h("span", { className: "soft" }, new Date(message.created_at).toLocaleString()),
-      message.acked ? h("span", { className: "soft" }, "✓ acknowledged") : ""),
+      message.acked ? h("span", { className: "soft" }, "✓ acknowledged") : "",
+      inProgress(message) ? h("strong", {}, inProgress(message)) : ""),
     h("h2", {}, `${model.nameOf(message.from_session)} → ${model.targetOf(message)}`),
     message.subject ? h("p", { dir: "auto" }, h("strong", {}, message.subject)) : "",
     h("pre", {}, message.body),
@@ -434,7 +443,8 @@ function showTooltip(target, node) {
   tip.replaceChildren(...(agent
     ? [h("strong", {}, agent.name), `${agent.model || agent.provider}, ${stateOf(agent)}, seen ${ago(agent.seenAt)}`,
       agent.summary ? h("div", { dir: "auto" }, agent.summary.slice(0, 160)) : ""]
-    : [h("strong", {}, `#${target.id}`), plural(node.members.length, "subscriber")]));
+    : [h("strong", {}, `#${target.id}`), [plural(node.members.length, "subscriber"),
+      model.topics.get(target.id)?.progress].filter(Boolean).join(", ")]));
   const { offsetWidth: w, offsetHeight: t } = tip, { clientWidth, clientHeight } = $("map");
   const x = Math.min(clientWidth - w - 8, Math.max(8, node.x - w / 2));
   const y = node.y + 20 + t > clientHeight ? node.y - t - 20 : node.y + 20;

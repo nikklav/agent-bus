@@ -33,6 +33,7 @@ def _run_hook(
     env = os.environ.copy()
     env.pop("AGENT_BUS_AS", None)
     env.pop("AGENT_BUS_DIR", None)
+    env.pop("CLAUDE_EFFORT", None)  # set when the suite runs inside Claude Code
     if env_extra:
         env.update(env_extra)
     return subprocess.run(
