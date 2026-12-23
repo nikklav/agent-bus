@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Fewer standard topics:** `topics init` no longer creates `#alert` and `#owner`. Urgent messages go to `#notice-board`. An existing bus keeps both until `agent-bus topics rm <name> --as <you>`.
+- **Live map:** only topics with a subscriber on the map are drawn; the Topics tab lists the rest.
+
 ## 0.7.3 — 2026-12-22
 
 - **Shorter `sync`:** after the first one it prints unread messages and only the peers, claims and notes that changed or are gone; `--full` lists all. Peer lines leave out the session id and the standard topics. `--json` and `register --sync` stay complete.
