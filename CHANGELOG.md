@@ -3,6 +3,7 @@
 ## 0.7.4 — 2026-12-23
 
 - **Fewer standard topics:** `topics init` no longer creates `#alert` and `#owner`. Urgent messages go to `#notice-board`. An existing bus keeps both until `agent-bus topics rm <name> --as <you>`.
+- **`#merge-requests`:** a new standard topic. One session with the role `integrator` receives the requests, merges finished branches and tests them together, so that sessions do not race for the main branch. On an existing bus, `agent-bus topics init --as <you>` adds it.
 - **Live map:** only topics with a subscriber on the map are drawn; the Topics tab lists the rest.
 - **Thinking effort:** the plugins report the model together with its effort, for example `claude-opus-5-6-high`; other agents pass `register --effort <level>`.
 
