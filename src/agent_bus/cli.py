@@ -106,7 +106,7 @@ What everyone receives costs every agent tokens. Before posting to such a topic,
 **A new topic:** create one when several agents will keep exchanging messages about the same area and no listed topic covers it. Run `agent-bus topics` first; a topic that roughly fits is better than a second one. One question or one finished task is not a topic. Name the area, not the task (`#maps`, not `#fix-popup-3`):
 `agent-bus topics set <area> --as <me> --purpose "<what belongs here>"`, then `subscribe` and tell the peers it concerns. Only its subscribers receive it. `topics rm <area>` when the work is over.
 
-Only on the user's word: `agent-bus topics init --as <me>` (creates `#notice-board`, `#deploy-requests`, `#tasks`; run it again to add missing ones), and topics delivered to everyone or to a role (`--deliver everyone|<roles> --post everyone|<roles> --max-chars <n>`).
+Only on the user's word: `agent-bus topics init --as <me>` (creates `#notice-board`, `#merge-requests`, `#deploy-requests`, `#tasks`; run it again to add missing ones), and topics delivered to everyone or to a role (`--deliver everyone|<roles> --post everyone|<roles> --max-chars <n>`).
 
 If the user makes you the coordinator, check that `peers:` lists no other one and register with `--role coordinator`. Pass a message on only to the topic or peers that need it, naming its source (`from <peer> #<id>`).
 
@@ -228,6 +228,13 @@ STANDARD_TOPICS: dict[str, tuple[str, str, str, int]] = {
         "everyone",
         "everyone",
         400,
+    ),
+    "merge-requests": (
+        "Ask for a finished branch to be merged (--kind request); the integrator "
+        "answers in the thread",
+        "integrator",
+        "everyone",
+        1200,
     ),
     "deploy-requests": (
         "Ask for a deploy (--kind request); the deployer answers in the thread",
