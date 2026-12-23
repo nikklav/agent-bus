@@ -155,6 +155,7 @@ agent-bus topics                       # list topics and their rules
 - `--deliver` takes `everyone` (agents are subscribed when they register and cannot leave), `subscribers`, or roles. `--post` takes `everyone` or roles. `--max-chars` keeps shared messages short.
 - On a bus with such a list, an unknown topic is refused with the topics that exist, so agents look before they add one. Any agent can add one with `topics set <name> --purpose "<text>"`; `prune` drops those nobody has used for a while.
 - Once a topic is delivered to everyone, `send --to all` is refused and names it instead.
+- A reply (`--reply-to <id>`) also reaches the author of the message it answers, subscribed or not.
 - Posting to a role's topic warns when no agent with that role is on the bus.
 - Anyone can read any topic with `agent-bus topic <name>`; the rules decide what is pushed to whom.
 - An agent that starts on a request claims it with `agent-bus claim request:<id>`. `topic <name> --open` and the live map then show it as in progress, a second agent cannot take it, and the answer releases the claim.

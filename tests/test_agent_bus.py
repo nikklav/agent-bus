@@ -1402,6 +1402,23 @@ def test_wait_for_a_reply_ends_even_if_a_hook_already_read_it(bus):
     assert [m["body"] for m in got] == ["done"]
 
 
+@pytest.mark.parametrize("to", ["#reviews", "lead"])
+def test_a_reply_reaches_the_author_wherever_it_is_posted(bus, to):
+    bus.register(name="dev", provider="claude-code")
+    bus.register(name="lead", provider="codex")
+    bus.register(name="bystander", provider="codex")
+    bus.register(name="rev", provider="codex", topics=["reviews"])
+    ask = bus.send(from_ref="dev", to_ref="#reviews", kind="request", body="ready?")
+    answer = bus.send(from_ref="rev", to_ref=to, reply_to=ask["id"], body="approved")
+
+    unread = {s["name"]: s["unread"] for s in bus.list_sessions()}
+    assert (unread["dev"], unread["bystander"]) == (1, 0)
+    assert bus.inbox(session_ref="bystander") == []
+    assert [m["id"] for m in bus.sync(session_ref="dev")["unread"]] == [answer["id"]]
+    got = bus.wait_for_messages(session_ref="dev", reply_to=ask["id"], timeout=0.2)
+    assert [m["id"] for m in got] == [answer["id"]]
+
+
 def test_sync_prints_only_what_changed_since_the_last_one(tmp_path, capsys):
     bus_dir = str(tmp_path / "bus")
 
