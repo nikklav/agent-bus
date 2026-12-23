@@ -18,7 +18,7 @@ const WORN_FROM_LAST = 500;
 const BASE_REPAINT_MS = 1000; // for traffic-driven changes; layout repaints at once
 const TAIL = 90;
 const TOPIC_WIDTH = 125; // px between topics that keep their labels apart
-const TOPIC_HEIGHT = 48;
+const TOPIC_HEIGHT = 60;
 const MODEL_ROOM = 40; // px between stops needed for a second label line
 const FLASH_MS = 900;
 const WAVE_MS = 1700;
@@ -445,8 +445,10 @@ export class TransitMap {
     g.textAlign = "center";
     g.textBaseline = "middle";
     for (const topic of this.topics.values()) {
-      const open = this.rules.get(topic.id)?.open ?? 0;
-      g.fillStyle = open ? this.colors.request : this.colors.raised;
+      const { open = 0, taken = 0, progress = "" } = this.rules.get(topic.id) ?? {};
+      // Filled while a request waits for someone, hollow once all are in progress.
+      const waiting = open > taken;
+      g.fillStyle = waiting ? this.colors.request : this.colors.raised;
       g.strokeStyle = open ? this.colors.request : this.colors.ink;
       g.lineWidth = 3.5;
       g.beginPath();
@@ -454,10 +456,14 @@ export class TransitMap {
       g.fill();
       g.stroke();
       if (open) {
-        g.fillStyle = this.onKind;
+        g.fillStyle = waiting ? this.onKind : this.colors.ink;
         g.fillText(open > 99 ? "99" : open, topic.x, topic.y + 1);
       }
       this.#halo(g, fit(g, `#${topic.id}`, this.topicRoom), topic.x, topic.y + 22, this.colors.ink);
+      if (!progress) continue;
+      g.font = `500 12px ${FONT}`;
+      this.#halo(g, fit(g, progress, this.topicRoom), topic.x, topic.y + 38, this.colors.inkSoft);
+      g.font = `600 14px ${FONT}`;
     }
   }
 

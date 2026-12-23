@@ -319,6 +319,13 @@ def test_topics_with_open_requests_and_worktrees_follow_the_bus(bus_dir, open_ta
     )
     topics = tab.until("topics")["topics"]
     assert {t["name"]: t["open"] for t in topics}["deploy-requests"] == 1
+    # The page places the marker by the topic of the claimed request.
+    bus.claim_many(session_ref="ops", resources=[f"request:{ask['id']}", "src/"])
+    claims = tab.until("claims")["claims"]
+    assert {c["resource"]: c["topic"] for c in claims} == {
+        f"request:{ask['id']}": "deploy-requests",
+        "src/": None,
+    }
     bus.send(from_ref="ops", to_ref="dev", reply_to=ask["id"], body="done")
     topics = tab.until("topics")["topics"]
     assert {t["name"]: t["open"] for t in topics}["deploy-requests"] == 0

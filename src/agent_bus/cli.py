@@ -25,7 +25,7 @@ import os
 import sys
 import time
 
-__version__ = "0.7.4"
+__version__ = "0.7.5"
 
 _ASCII_LOWER_ALNUM = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
 _NAME_CHARS = _ASCII_LOWER_ALNUM | frozenset("_-")
@@ -101,7 +101,7 @@ What everyone receives costs every agent tokens. Before posting to such a topic,
 
 **Waiting for something:** run `agent-bus wait --as <me> --reply-to <id> --timeout 7200` (or `--topic <ch>`) as a background command. An idle session is not woken by the bus; a background command that ends wakes it in most apps.
 
-**Requests** (`--kind request` to a topic) stay open until someone replies with `--reply-to`; `agent-bus topic <ch> --open` lists them. Answer once, when the outcome is known.
+**Requests** (`--kind request` to a topic) stay open until someone replies with `--reply-to`; `agent-bus topic <ch> --open` lists them. Before you work on one, claim it: `agent-bus claim --as <me> --ttl 7200 request:<id>`. Others then see it is in progress, nobody starts it twice, and your answer releases it. Answer once with `--kind reply`, when the outcome is known.
 
 **A new topic:** create one when several agents will keep exchanging messages about the same area and no listed topic covers it. Run `agent-bus topics` first; a topic that roughly fits is better than a second one. One question or one finished task is not a topic. Name the area, not the task (`#maps`, not `#fix-popup-3`):
 `agent-bus topics set <area> --as <me> --purpose "<what belongs here>"`, then `subscribe` and tell the peers it concerns. Only its subscribers receive it. `topics rm <area>` when the work is over.
@@ -680,6 +680,12 @@ def _validate_claim_target(res: str) -> str:
         )
     if not val:
         raise ValueError(f"invalid empty resource target in {res!r}")
+    if scheme == "request":
+        # One spelling per message, so that answering it finds the claim.
+        number = val.removeprefix("#")
+        if not (number.isascii() and number.isdigit()):
+            raise ValueError(f"{res!r} must name a message, for example request:12")
+        return f"request:{int(number)}"
     return cleaned
 
 
@@ -2459,10 +2465,7 @@ class AgentBus:
                 if parent["from_session"] != sender["id"] and (
                     parent["to_session"] is None or parent["to_session"] == sender["id"]
                 ):
-                    conn.execute(
-                        "UPDATE messages SET acked_at = COALESCE(acked_at, ?) WHERE id = ?",
-                        (now, reply_to),
-                    )
+                    self._close_message(conn, reply_to, now)
             if not resolved_thread:
                 resolved_thread = f"t-{_token_hex(4)}"
 
@@ -2823,6 +2826,17 @@ class AgentBus:
                     last_sig = self._db_signature()
                     last_query = time.monotonic()
 
+    @staticmethod
+    def _close_message(conn, message_id: int, now: str) -> None:
+        """Mark a message as answered and end the claim of whoever worked on it."""
+        conn.execute(
+            "UPDATE messages SET acked_at = COALESCE(acked_at, ?) WHERE id = ?",
+            (now, message_id),
+        )
+        conn.execute(
+            "DELETE FROM claims WHERE resource = ?", (f"request:{message_id}",)
+        )
+
     def ack(self, *, session_ref: str, message_id: int) -> dict:
         now = _iso()
 
@@ -2837,10 +2851,7 @@ class AgentBus:
                 raise PermissionError(
                     f"message {message_id} is addressed to {msg['to_session']}, not {me['name']}"
                 )
-            conn.execute(
-                "UPDATE messages SET acked_at = COALESCE(acked_at, ?) WHERE id = ?",
-                (now, message_id),
-            )
+            self._close_message(conn, message_id, now)
             # Only advance last_seen_msg_id if no earlier unread visible message would be skipped.
             skipped = None
             if message_id > me["last_seen_msg_id"]:
@@ -2896,8 +2907,12 @@ class AgentBus:
     def get_topic(
         self, topic: str, *, limit: int = 50, open_only: bool = False
     ) -> list[dict]:
-        """Return a topic's latest messages, or only its unanswered requests."""
+        """Return a topic's latest messages, or only its unanswered requests.
+
+        ``taken_by`` names the session that holds the ``request:<id>`` claim.
+        """
         _check_pos_limit(limit)
+        now = _iso()
         clean = _validate_topic(topic)
         open_sql = ""
         if open_only:
@@ -2909,7 +2924,11 @@ class AgentBus:
                 f"""
                 SELECT m.*,
                        sf.name AS from_name, sf.provider AS from_provider,
-                       st.name AS to_name, st.provider AS to_provider
+                       st.name AS to_name, st.provider AS to_provider,
+                       (SELECT s.name FROM claims c
+                        JOIN sessions s ON s.id = c.session_id
+                        WHERE c.resource = 'request:' || m.id
+                          AND c.expires_at > ?) AS taken_by
                 FROM messages m
                 JOIN sessions sf ON sf.id = m.from_session
                 LEFT JOIN sessions st ON st.id = m.to_session
@@ -2917,7 +2936,7 @@ class AgentBus:
                 ORDER BY m.id DESC
                 LIMIT ?
                 """,
-                (clean, limit),
+                (now, clean, limit),
             ).fetchall()
             return self._hydrate_rows(list(reversed(rows)))
 
@@ -3209,6 +3228,8 @@ class AgentBus:
 
             results: list[dict] = []
             for clean_res in clean_list:
+                if clean_res.startswith("request:"):
+                    self._require_open_request(conn, int(clean_res[8:]))
                 conflicts = [
                     c
                     for c in other_claims
@@ -3265,6 +3286,16 @@ class AgentBus:
             return results
 
         return self._run_write(_op)
+
+    @staticmethod
+    def _require_open_request(conn, message_id: int) -> None:
+        msg = conn.execute(
+            "SELECT kind, acked_at FROM messages WHERE id = ?", (message_id,)
+        ).fetchone()
+        if msg is None:
+            raise KeyError(f"message {message_id} not found")
+        if msg["kind"] not in OPEN_KINDS or msg["acked_at"] is not None:
+            raise ValueError(f"message {message_id} is not waiting for an answer")
 
     def check_claims(
         self,
@@ -4305,6 +4336,8 @@ def _print_messages(
             dest = ""
         re_tag = f" re:#{m['reply_to']}" if m.get("reply_to") else ""
         ack = " ack" if m.get("acked_at") else ""
+        if m.get("taken_by"):
+            ack += f" in progress: {m['taken_by']}"
         subj = f" | {m['subject']}" if m.get("subject") else ""
         print(
             f"#{m['id']} {m['kind']} {m['from_name']}{dest} [{m['thread_id']}] "

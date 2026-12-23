@@ -265,6 +265,7 @@ footer {
   font-weight: 700;
   line-height: 1;
 }
+.open.taken { background: var(--raised); color: var(--ink); }
 
 @media (max-width: 820px) {
   body { height: auto; min-height: 100dvh; display: block; }
