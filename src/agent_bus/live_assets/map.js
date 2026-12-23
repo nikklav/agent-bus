@@ -447,7 +447,7 @@ export class TransitMap {
     for (const topic of this.topics.values()) {
       const open = this.rules.get(topic.id)?.open ?? 0;
       g.fillStyle = open ? this.colors.request : this.colors.raised;
-      g.strokeStyle = topic.id === "alert" ? this.colors.blocker : open ? this.colors.request : this.colors.ink;
+      g.strokeStyle = open ? this.colors.request : this.colors.ink;
       g.lineWidth = 3.5;
       g.beginPath();
       g.roundRect(topic.x - 15, topic.y - 8, 30, 16, 8);
