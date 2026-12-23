@@ -25,7 +25,7 @@ import os
 import sys
 import time
 
-__version__ = "0.7.5"
+__version__ = "0.7.6"
 
 _ASCII_LOWER_ALNUM = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
 _NAME_CHARS = _ASCII_LOWER_ALNUM | frozenset("_-")
@@ -251,16 +251,23 @@ STANDARD_TOPICS: dict[str, tuple[str, str, str, int]] = {
 }
 OPEN_KINDS = ("request", "review", "blocker", "handoff")
 
-VISIBILITY_SQL = """
+# Whether session `s` receives message `m`. A reply always reaches the author of
+# the message it answers, wherever it is posted.
+_REACHES_SQL = """
 (
-    m.to_session = ?
+    m.to_session = s.id
     OR (m.to_session IS NULL AND m.topic = '')
     OR (m.topic != '' AND EXISTS (
         SELECT 1 FROM subscriptions sub
-        WHERE sub.session_id = ? AND sub.topic = m.topic
+        WHERE sub.session_id = s.id AND sub.topic = m.topic
     ))
+    OR EXISTS (
+        SELECT 1 FROM messages asked
+        WHERE asked.id = m.reply_to AND asked.from_session = s.id
+    )
 )
 """
+VISIBILITY_SQL = f"EXISTS (SELECT 1 FROM sessions s WHERE s.id = ? AND {_REACHES_SQL})"
 
 
 # ---------------------------------------------------------------------------
@@ -2348,19 +2355,12 @@ class AgentBus:
         cutoff = _iso(-stale_minutes * 60.0)
 
         def _op(conn) -> list[dict]:
-            unread_subquery = """
+            unread_subquery = f"""
                 (SELECT COUNT(*)
                  FROM messages m
                  WHERE m.id > s.last_seen_msg_id
                    AND m.from_session != s.id
-                   AND (
-                       m.to_session = s.id
-                       OR (m.to_session IS NULL AND m.topic = '')
-                       OR (m.topic != '' AND EXISTS (
-                           SELECT 1 FROM subscriptions sub
-                           WHERE sub.session_id = s.id AND sub.topic = m.topic
-                       ))
-                   )
+                   AND {_REACHES_SQL}
                 ) AS unread,
                 (SELECT COALESCE(GROUP_CONCAT(topic, ','), '')
                  FROM (SELECT topic FROM subscriptions sub WHERE sub.session_id = s.id ORDER BY topic ASC)
@@ -2593,7 +2593,7 @@ class AgentBus:
                     return me, [], me["last_seen_msg_id"]
 
             clauses = [VISIBILITY_SQL]
-            params: list[object] = [me["id"], me["id"]]
+            params: list[object] = [me["id"]]
 
             if not include_self:
                 clauses.append("m.from_session != ?")
@@ -2659,7 +2659,6 @@ class AgentBus:
                         (
                             me["last_seen_msg_id"],
                             max_id,
-                            me["id"],
                             me["id"],
                             me["id"],
                         ),
@@ -2866,7 +2865,6 @@ class AgentBus:
                     (
                         me["last_seen_msg_id"],
                         message_id,
-                        me["id"],
                         me["id"],
                         me["id"],
                     ),
@@ -3461,7 +3459,7 @@ class AgentBus:
                 ORDER BY m.id ASC
                 LIMIT ?
                 """,
-                (me["id"], me["id"], me["id"], me["last_seen_msg_id"], limit + 1),
+                (me["id"], me["id"], me["last_seen_msg_id"], limit + 1),
             ).fetchall()
             has_more = len(msg_rows) > limit
             unread = self._hydrate_rows(msg_rows[:limit])

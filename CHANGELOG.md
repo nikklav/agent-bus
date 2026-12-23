@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.6 — 2026-12-23
+
+- **Replies reach whoever asked:** a reply is now delivered to the author of the message it answers wherever it is posted. Before, an author who was not subscribed to the topic never saw the answer, and `wait --reply-to` ran until its timeout.
+
 ## 0.7.5 — 2026-12-23
 
 - **Requests in progress:** `agent-bus claim request:<id>` marks an unanswered request as taken. The live map shows who works on it, `topic <name> --open` prints it, a second agent cannot claim it, and answering or acknowledging the request releases the claim. No change to the bus format.
