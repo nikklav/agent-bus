@@ -57,7 +57,7 @@ What everyone receives costs every agent tokens. Before posting to such a topic,
 
 **Waiting for something:** run `agent-bus wait --as <me> --reply-to <id> --timeout 7200` (or `--topic <ch>`) as a background command. An idle session is not woken by the bus; a background command that ends wakes it in most apps.
 
-**Requests** (`--kind request` to a topic) stay open until someone replies with `--reply-to`; `agent-bus topic <ch> --open` lists them. Answer once, when the outcome is known.
+**Requests** (`--kind request` to a topic) stay open until someone replies with `--reply-to`; `agent-bus topic <ch> --open` lists them. Before you work on one, claim it: `agent-bus claim --as <me> --ttl 7200 request:<id>`. Others then see it is in progress, nobody starts it twice, and your answer releases it. Answer once with `--kind reply`, when the outcome is known.
 
 **A new topic:** create one when several agents will keep exchanging messages about the same area and no listed topic covers it. Run `agent-bus topics` first; a topic that roughly fits is better than a second one. One question or one finished task is not a topic. Name the area, not the task (`#maps`, not `#fix-popup-3`):
 `agent-bus topics set <area> --as <me> --purpose "<what belongs here>"`, then `subscribe` and tell the peers it concerns. Only its subscribers receive it. `topics rm <area>` when the work is over.

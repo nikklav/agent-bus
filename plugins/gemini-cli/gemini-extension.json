@@ -1,5 +1,5 @@
 {
   "name": "agent-bus",
-  "version": "0.7.4",
+  "version": "0.7.5",
   "description": "Cross-agent SQLite coordination bus for AI coding agents across apps, git worktrees, and containers — with passive wake-up hooks, file-claim guards, shared scratchpad notes, and #topic messaging."
 }

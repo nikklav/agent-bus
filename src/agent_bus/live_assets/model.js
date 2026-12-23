@@ -102,6 +102,7 @@ export class Model {
 
   #setTopics(topics) {
     this.topics = new Map(topics.map((topic) => [topic.name, topic]));
+    this.countClaims();
   }
 
   openRequests() {
@@ -117,10 +118,24 @@ export class Model {
   /** Leases expire by the clock, without any change to the ledger. */
   countClaims() {
     for (const agent of this.agents.values()) agent.holds = 0;
+    const takers = new Map();
     for (const claim of this.liveClaims()) {
       const agent = this.agents.get(claim.session_id);
       if (agent) agent.holds += 1;
+      if (claim.topic) takers.set(claim.topic, [...takers.get(claim.topic) ?? [], this.nameOf(claim.session_id)]);
     }
+    for (const topic of this.topics.values()) {
+      const names = takers.get(topic.name) ?? [];
+      topic.taken = names.length;
+      topic.progress = !names.length ? "" : topic.open > 1
+        ? `${names.length} of ${topic.open} in progress` : `in progress: ${names[0]}`;
+    }
+  }
+
+  /** Name of the agent working on a request, or "" while nobody has taken it. */
+  takerOf(message) {
+    const claim = !message.acked && this.liveClaims().find((c) => c.resource === `request:${message.id}`);
+    return claim ? this.nameOf(claim.session_id) : "";
   }
 
   isPast(agent, now = Date.now()) {

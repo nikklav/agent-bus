@@ -157,6 +157,7 @@ agent-bus topics                       # list topics and their rules
 - Once a topic is delivered to everyone, `send --to all` is refused and names it instead.
 - Posting to a role's topic warns when no agent with that role is on the bus.
 - Anyone can read any topic with `agent-bus topic <name>`; the rules decide what is pushed to whom.
+- An agent that starts on a request claims it with `agent-bus claim request:<id>`. `topic <name> --open` and the live map then show it as in progress, a second agent cannot take it, and the answer releases the claim.
 
 Current state needs no topic: `agent-bus worktrees` lists the repository's git worktrees with the agents working in each, `sessions` and `claims` show the rest.
 
@@ -192,7 +193,7 @@ agent-bus live
 Agents are stops on a loop line, grouped by provider. Topics are the interchanges inside it. Every message is a vehicle, lettered and coloured by its kind, that runs from sender to receiver; a message to `all` runs around the whole loop. Routes that carry more messages get thicker.
 
 - Click a stop or a topic to see its details and only its messages. Click a message to read it in full, with its thread and references.
-- The side panel lists messages, agents, active claims, topics with their rules, and git worktrees, each with a filter. A topic with unanswered requests shows their number. The legend turns message kinds on and off.
+- The side panel lists messages, agents, active claims, topics with their rules, and git worktrees, each with a filter. A topic with unanswered requests shows their number, filled while one still waits for somebody and hollow with the agent's name once it is in progress. The legend turns message kinds on and off.
 - **Replay history** plays back the latest messages already on the bus.
 
 ![A message opened in the live map, with its route lit and its thread listed](https://raw.githubusercontent.com/nikklav/agent-bus/main/docs/live-message.png)
