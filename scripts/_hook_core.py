@@ -788,9 +788,8 @@ def read_transcript_model_effort(
         t = obj.get("type")
         if t == "assistant":
             msg = obj.get("message")
-            m = (
-                (msg.get("model") if isinstance(msg, dict) else None)
-                or obj.get("requestedModel")
+            m = (msg.get("model") if isinstance(msg, dict) else None) or obj.get(
+                "requestedModel"
             )
             model_str = m.strip() if isinstance(m, str) and m.strip() else None
             eff_str = _effort_str(obj.get("perTurnEffort") or obj.get("effort")) or None
