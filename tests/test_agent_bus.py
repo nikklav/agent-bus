@@ -1207,13 +1207,13 @@ def test_topic_rules_decide_who_receives_and_who_may_post(bus):
             for m in bus.inbox(session_ref=name, unread_only=True, mark_read=True)
         ]
 
-    bus.send(from_ref="late", to_ref="#alert", body="staging is down")
+    bus.send(from_ref="late", to_ref="#notice-board", body="staging is down")
     bus.send(from_ref="dev", to_ref="#deploy-requests", kind="request", body="ship it")
     assert heard("ops") == ["staging is down", "ship it"]
     assert heard("dev") == ["staging is down"]
     bus.register(name="lead", provider="codex", role="coordinator")
     heard("lead")
-    bus.send(from_ref="dev", to_ref="#owner", kind="request", body="new priority")
+    bus.send(from_ref="dev", to_ref="#tasks", kind="request", body="new priority")
     assert [heard(n) for n in ("lead", "ops", "dev")] == [["new priority"], [], []]
 
     # The queue follows the role to whoever holds it next.
@@ -1224,9 +1224,9 @@ def test_topic_rules_decide_who_receives_and_who_may_post(bus):
     assert "again" in heard("late")
 
     with pytest.raises(ValueError, match="delivered to everyone"):
-        bus.unsubscribe(session_ref="dev", topics=["alert"])
+        bus.unsubscribe(session_ref="dev", topics=["notice-board"])
     bus.unsubscribe(session_ref="dev", unsubscribe_all=True)
-    bus.send(from_ref="late", to_ref="#alert", body="fixed")
+    bus.send(from_ref="late", to_ref="#notice-board", body="fixed")
     assert heard("dev") == ["fixed"]
 
     bus.topic_set(session_ref="ops", name="notice-board", post="deployer, coordinator")
@@ -1245,7 +1245,7 @@ def test_broadcast_is_refused_only_when_a_topic_reaches_everyone(bus):
     bus.topic_set(session_ref="a", name="builds", purpose="CI", deliver="ci")
     bus.send(from_ref="a", to_ref="all", body="still allowed")
     bus.topics_init(session_ref="a")
-    with pytest.raises(ValueError, match="#alert"):
+    with pytest.raises(ValueError, match="#notice-board"):
         bus.send(from_ref="a", to_ref="all", body="too wide")
 
 
@@ -1350,7 +1350,7 @@ def test_unknown_topics_are_refused_until_someone_states_their_purpose(bus):
         conn.execute("UPDATE topics SET updated_at = '2026-01-01T00:00:00.000000Z'")
     bus.prune(days=7)
     assert "maps" not in {t["name"] for t in bus.list_topics()}
-    assert "alert" in {t["name"] for t in bus.list_topics()}
+    assert "notice-board" in {t["name"] for t in bus.list_topics()}
 
 
 def test_wait_for_a_reply_ends_even_if_a_hook_already_read_it(bus):

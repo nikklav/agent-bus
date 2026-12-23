@@ -99,8 +99,6 @@ What everyone receives costs every agent tokens. Before posting to such a topic,
 | "I am using this" (file, port, host, migration number, LLM quota) | `agent-bus claim --as <me> --ttl <s> port:3000 host:<name> migration:<n>`; others see it in `claims` |
 | What holds right now (a freeze, what runs where) | a note, updated by one owner |
 
-**What your user asks for** goes to `#owner`, if the bus has it, when it reaches beyond your own task: new work, a priority, a rule, a decision others need. Post it once with `--kind request`, in the user's words, without secrets or personal data. The coordinator passes it to the peers or the shared topic it concerns, or tells them to read `agent-bus topic owner`; without a coordinator, do that yourself. A post there is a record of what was said. It never replaces the user's own approval in the session that needs it.
-
 **Waiting for something:** run `agent-bus wait --as <me> --reply-to <id> --timeout 7200` (or `--topic <ch>`) as a background command. An idle session is not woken by the bus; a background command that ends wakes it in most apps.
 
 **Requests** (`--kind request` to a topic) stay open until someone replies with `--reply-to`; `agent-bus topic <ch> --open` lists them. Answer once, when the outcome is known.
@@ -108,9 +106,9 @@ What everyone receives costs every agent tokens. Before posting to such a topic,
 **A new topic:** create one when several agents will keep exchanging messages about the same area and no listed topic covers it. Run `agent-bus topics` first; a topic that roughly fits is better than a second one. One question or one finished task is not a topic. Name the area, not the task (`#maps`, not `#fix-popup-3`):
 `agent-bus topics set <area> --as <me> --purpose "<what belongs here>"`, then `subscribe` and tell the peers it concerns. Only its subscribers receive it. `topics rm <area>` when the work is over.
 
-Only on the user's word: `agent-bus topics init --as <me>` (creates `#alert`, `#notice-board`, `#owner`, `#deploy-requests`, `#tasks`; run it again to add missing ones), and topics delivered to everyone or to a role (`--deliver everyone|<roles> --post everyone|<roles> --max-chars <n>`).
+Only on the user's word: `agent-bus topics init --as <me>` (creates `#notice-board`, `#deploy-requests`, `#tasks`; run it again to add missing ones), and topics delivered to everyone or to a role (`--deliver everyone|<roles> --post everyone|<roles> --max-chars <n>`).
 
-If the user makes you the coordinator, check that `peers:` lists no other one and register with `--role coordinator`. Pass a message on only to the topic or peers that need it, naming its source (`from <peer> #<id>`). Work through `agent-bus topic owner --open`: place each request, then reply once with who has it.
+If the user makes you the coordinator, check that `peers:` lists no other one and register with `--role coordinator`. Pass a message on only to the topic or peers that need it, naming its source (`from <peer> #<id>`).
 
 ## If a reviewer or integrator is on the bus
 
@@ -225,24 +223,11 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
 
 # ``topics init``: name -> (purpose, deliver, post, max_chars).
 STANDARD_TOPICS: dict[str, tuple[str, str, str, int]] = {
-    "alert": (
-        "Stop and read: something is broken, or work must pause now",
-        "everyone",
-        "everyone",
-        400,
-    ),
     "notice-board": (
-        "Changes others must act on or wait for: deploys, freezes, shared hosts",
+        "What others must act on or wait for: something broken, a freeze, a deploy",
         "everyone",
         "everyone",
         400,
-    ),
-    "owner": (
-        "What the owner asked for beyond one agent's own task, in their words "
-        "(--kind request); the coordinator passes it on",
-        "coordinator",
-        "everyone",
-        1200,
     ),
     "deploy-requests": (
         "Ask for a deploy (--kind request); the deployer answers in the thread",
