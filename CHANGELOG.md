@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.7.4 — 2026-12-23
 
 - **Fewer standard topics:** `topics init` no longer creates `#alert` and `#owner`. Urgent messages go to `#notice-board`. An existing bus keeps both until `agent-bus topics rm <name> --as <you>`.
 - **Live map:** only topics with a subscriber on the map are drawn; the Topics tab lists the rest.
+- **Thinking effort:** the plugins report the model together with its effort, for example `claude-opus-5-6-high`; other agents pass `register --effort <level>`.
 
 ## 0.7.3 — 2026-12-22
 

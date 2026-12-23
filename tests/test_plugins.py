@@ -434,11 +434,14 @@ def test_antigravity_hook_lifecycle(tmp_path: Path) -> None:
         cwd=plugin,
     )
     sessions_after = json.loads(_run_cli(cli, repo, "--json", "sessions"))
-    assert {s["name"]: s["model"] for s in sessions_after}["agy-ui"] == "gemini-4-neon-high"
+    assert {s["name"]: s["model"] for s in sessions_after}[
+        "agy-ui"
+    ] == "gemini-4-neon-high"
     # Follows mid-session model/effort switch on PreInvocation
     with transcript.open("a", encoding="utf-8") as fh:
         fh.write(
-            json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-medium"}) + "\n"
+            json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-medium"})
+            + "\n"
         )
     _run_hook(
         hook,
@@ -446,10 +449,9 @@ def test_antigravity_hook_lifecycle(tmp_path: Path) -> None:
         cwd=plugin,
     )
     sessions_after2 = json.loads(_run_cli(cli, repo, "--json", "sessions"))
-    assert (
-        {s["name"]: s["model"] for s in sessions_after2}["agy-ui"]
-        == "gemini-4-neon-medium"
-    )
+    assert {s["name"]: s["model"] for s in sessions_after2}[
+        "agy-ui"
+    ] == "gemini-4-neon-medium"
 
     # Lowercase leave clears uppercase-registered Agy-UI
     _run_cli(cli, repo, "leave", "--as", "agy-ui")
@@ -900,9 +902,7 @@ def test_claude_code_hook_lifecycle(tmp_path: Path) -> None:
     )
     haiku_transcript = tmp_path / "haiku-transcript.jsonl"
     haiku_transcript.write_text(
-        json.dumps(
-            {"type": "assistant", "message": {"model": "claude-haiku-4-5"}}
-        )
+        json.dumps({"type": "assistant", "message": {"model": "claude-haiku-4-5"}})
         + "\n",
         encoding="utf-8",
     )
@@ -916,14 +916,26 @@ def test_claude_code_hook_lifecycle(tmp_path: Path) -> None:
     )
     # Registering with --effort combines cleanly without duplication
     again = "agent-bus register --name claude-api --provider claude-code"
-    _run_cli(cli, repo, *again.split()[1:], "--model", "claude-opus-5-6", "--effort", "high")
-    listed = json.loads(_run_cli(cli, repo, "--json", "sessions"))
-    assert {s["name"]: s["model"] for s in listed}["claude-api"] == "claude-opus-5-6-high"
     _run_cli(
-        cli, repo, *again.split()[1:], "--model", "gemini-4-neon-high", "--effort", "high"
+        cli, repo, *again.split()[1:], "--model", "claude-opus-5-6", "--effort", "high"
+    )
+    listed = json.loads(_run_cli(cli, repo, "--json", "sessions"))
+    assert {s["name"]: s["model"] for s in listed}[
+        "claude-api"
+    ] == "claude-opus-5-6-high"
+    _run_cli(
+        cli,
+        repo,
+        *again.split()[1:],
+        "--model",
+        "gemini-4-neon-high",
+        "--effort",
+        "high",
     )
     listed2 = json.loads(_run_cli(cli, repo, "--json", "sessions"))
-    assert {s["name"]: s["model"] for s in listed2}["claude-api"] == "gemini-4-neon-high"
+    assert {s["name"]: s["model"] for s in listed2}[
+        "claude-api"
+    ] == "gemini-4-neon-high"
     # Registering again without --model keeps the model, and a wrong one is corrected.
     _run_cli(cli, repo, *again.split()[1:])
     assert model_after() == "gemini-4-neon-high"
@@ -1085,10 +1097,9 @@ def test_codex_hook_lifecycle(tmp_path: Path) -> None:
         env_extra=env,
     )
     codex_sessions = json.loads(_run_cli(cli, repo, "--json", "sessions"))
-    assert (
-        {s["name"]: s["model"] for s in codex_sessions}["codex-tests"]
-        == "gpt-5.3-codex-xhigh"
-    )
+    assert {s["name"]: s["model"] for s in codex_sessions}[
+        "codex-tests"
+    ] == "gpt-5.3-codex-xhigh"
     codex_transcript = tmp_path / "codex-transcript.jsonl"
     codex_transcript.write_text(
         json.dumps(
@@ -1114,10 +1125,9 @@ def test_codex_hook_lifecycle(tmp_path: Path) -> None:
         env_extra=env,
     )
     codex_sessions2 = json.loads(_run_cli(cli, repo, "--json", "sessions"))
-    assert (
-        {s["name"]: s["model"] for s in codex_sessions2}["codex-tests"]
-        == "gpt-5.3-codex-medium"
-    )
+    assert {s["name"]: s["model"] for s in codex_sessions2}[
+        "codex-tests"
+    ] == "gpt-5.3-codex-medium"
 
 
 @_REPO_ONLY
