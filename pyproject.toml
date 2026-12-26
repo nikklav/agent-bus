@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sqlite-agent-bus"
-version = "0.7.6"
+version = "0.8.0"
 description = "Fast, zero-dependency SQLite coordination bus (CLI, Skill & MCP server) for cross-provider AI coding agents"
 readme = "README.md"
 license = "MIT"
@@ -83,12 +83,6 @@ packages = ["src/agent_bus"]
 "plugins/cursor/rules/agent-bus.mdc" = "agent_bus/plugin_assets/cursor/rules/agent-bus.mdc"
 "plugins/cursor/skills/agent-bus/SKILL.md" = "agent_bus/plugin_assets/cursor/skills/agent-bus/SKILL.md"
 "plugins/cursor/scripts/hook.py" = "agent_bus/plugin_assets/cursor/scripts/hook.py"
-"plugins/gemini-cli/gemini-extension.json" = "agent_bus/plugin_assets/gemini-cli/gemini-extension.json"
-"plugins/gemini-cli/GEMINI.md" = "agent_bus/plugin_assets/gemini-cli/GEMINI.md"
-"plugins/gemini-cli/hooks/hooks.json" = "agent_bus/plugin_assets/gemini-cli/hooks/hooks.json"
-"plugins/gemini-cli/README.md" = "agent_bus/plugin_assets/gemini-cli/README.md"
-"plugins/gemini-cli/skills/agent-bus/SKILL.md" = "agent_bus/plugin_assets/gemini-cli/skills/agent-bus/SKILL.md"
-"plugins/gemini-cli/scripts/hook.py" = "agent_bus/plugin_assets/gemini-cli/scripts/hook.py"
 
 [tool.hatch.build.targets.sdist]
 include = [

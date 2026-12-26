@@ -38,6 +38,27 @@ def _tool_failed(payload: dict) -> bool:
     return False
 
 
+# Background work that keeps the session busy after its turn. A background shell
+# does not count: it is usually `agent-bus wait`.
+_BUSY_TASKS = {"subagent", "teammate", "workflow"}
+_LIMIT_ERRORS = {"rate_limit", "billing_error"}
+
+
+def _record_turn(payload: dict, status: str, reason: str = "") -> None:
+    try:
+        core.record_turn(
+            status,
+            reason=reason,
+            cwd=payload.get("cwd") or os.getcwd(),
+            st_path=_state_path(payload),
+            cli_path=os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), "agent-bus"
+            ),
+        )
+    except Exception:
+        pass  # the status is a courtesy; unread messages still have to arrive
+
+
 def main() -> int:
     try:
         raw = sys.stdin.read()
@@ -66,7 +87,20 @@ def main() -> int:
                 )
             return 0
 
+        if event == "StopFailure" and payload.get("error") in _LIMIT_ERRORS:
+            text = payload.get("last_assistant_message") or payload.get("error_details")
+            _record_turn(payload, "limited", core.limit_reason(text, known=True))
+            return 0
+
+        if event in ("Stop", "StopFailure", "Interrupt", "SessionEnd"):
+            tasks = payload.get("background_tasks") if event == "Stop" else None
+            busy = any(t.get("type") in _BUSY_TASKS for t in tasks or ())
+            if not busy and not payload.get("agent_id"):
+                _record_turn(payload, "idle")
+            return 0
+
         if event == "UserPromptSubmit":
+            _record_turn(payload, "active")
             text = core.check_unread_text(
                 cwd=cwd,
                 workspace_paths=None,
@@ -125,6 +159,7 @@ def main() -> int:
             # to the session, so only the session itself receives mid-turn.
             if payload.get("agent_id"):
                 return 0
+            _record_turn(payload, "active")
             core.record_model(
                 payload.get("model"),
                 effort=payload.get("effort") or payload.get("reasoning_effort"),

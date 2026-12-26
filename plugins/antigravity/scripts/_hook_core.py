@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 
 sys.dont_write_bytecode = True
 
@@ -705,7 +706,9 @@ def record_post_tool_actions(
             continue
         if action == "register" and handle:
             sessions[bus_dir] = {"handle": handle}
-            state.pop("model", None)  # registering may have overwritten it
+            # Registering may have overwritten both.
+            state.pop("model", None)
+            state.pop("turn", None)
             changed = True
         elif action == "leave":
             cur = sessions.get(bus_dir)
@@ -866,6 +869,63 @@ def record_model(
     with cli.AgentBus(bus_dir, busy_timeout_ms=_HOOK_BUSY_TIMEOUT_MS) as bus:
         bus.set_model(session_ref=me, model=label)
     state["model"] = seen
+    save_state(st_path, state)
+
+
+_TURN_REFRESH_SECONDS = 600
+_LIMIT_WORDS = (
+    "usage limit",
+    "session limit",
+    "weekly limit",
+    "rate limit",
+    "spend limit",
+    "quota",
+    "too many requests",
+)
+
+
+def limit_reason(error: object, *, known: bool = False) -> str:
+    """Return an error as one short line if it says that the usage limit is reached.
+
+    ``known`` skips the check for apps that name the kind of error themselves.
+    """
+    text = " ".join(error.split()) if isinstance(error, str) else ""
+    if not known and not any(word in text.lower() for word in _LIMIT_WORDS):
+        return ""
+    text = text.removeprefix("API Error: ").replace("|", "/")
+    return text[:120] or "Usage limit reached"
+
+
+def record_turn(
+    status: str,
+    *,
+    reason: str = "",
+    cwd: str | None,
+    workspace_paths: list[str] | None = None,
+    st_path: str | None,
+    cli_path: str | None = None,
+) -> None:
+    """Show the session as active while a turn runs, then as idle or limited.
+
+    Opens the bus only when that changes, and now and then during a long turn so
+    that the session does not look silent.
+    """
+    _, _, bus_dir = resolve_paths(cwd, workspace_paths)
+    if not bus_dir or not os.path.isfile(os.path.join(bus_dir, "bus.db")):
+        return
+    state = load_state(st_path)
+    me = get_session_handle(state, bus_dir)
+    if not me:
+        return
+    turn, now = [bus_dir, me, status], time.time()
+    last = state.get("turn")
+    if isinstance(last, list) and last[:3] == turn:
+        if status != "active" or now - last[3] < _TURN_REFRESH_SECONDS:
+            return
+    cli = load_cli(cli_path)
+    with cli.AgentBus(bus_dir, busy_timeout_ms=_HOOK_BUSY_TIMEOUT_MS) as bus:
+        bus.set_turn(session_ref=me, status=status, reason=reason)
+    state["turn"] = [*turn, now]
     save_state(st_path, state)
 
 

@@ -39,6 +39,7 @@ _HISTORY = 500
 _BATCH = 500
 _MAX_AGENTS = 2000
 _MAX_CLAIMS = 500
+_MAX_REQUESTS = 50  # per topic; the count itself is exact
 _MAX_THREAD = 200
 _MAX_BODY_CHARS = 200_000
 _MAX_STREAMS = 32
@@ -181,11 +182,11 @@ class LiveFeed:
         return acked
 
     def _read_topics(self) -> list[dict]:
-        """Return topics that have rules, with their number of unanswered requests."""
+        """Return topics that have rules, with their oldest unanswered requests."""
         if not self._select("SELECT 1 FROM sqlite_master WHERE name = 'topics'"):
             return []  # written by an agent-bus older than topic rules
         kinds = ", ".join(f"'{kind}'" for kind in OPEN_KINDS)
-        return self._select(
+        topics = self._select(
             f"""
             SELECT t.name, t.purpose, t.deliver, t.post, t.max_chars,
                    (SELECT COUNT(*) FROM messages m
@@ -194,6 +195,19 @@ class LiveFeed:
             FROM topics t ORDER BY t.name
             """
         )
+        for topic in topics:
+            topic["requests"] = self._select(
+                f"""
+                SELECT id, created_at, from_session,
+                       substr(CASE subject WHEN '' THEN body ELSE subject END, 1, 140)
+                           AS title
+                FROM messages
+                WHERE topic = ? AND acked_at IS NULL AND kind IN ({kinds})
+                ORDER BY id LIMIT ?
+                """,
+                (topic["name"], _MAX_REQUESTS),
+            )
+        return topics
 
     def _read_roster(self) -> dict:
         """Re-read agents, claims, topics and worktrees, returning only what differs."""

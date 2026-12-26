@@ -20,6 +20,24 @@
         "matcher": "Bash|Shell|Terminal|run_terminal_cmd",
         "timeout": 5
       }
+    ],
+    "beforeSubmitPrompt": [
+      {
+        "command": "python3 -BS ./scripts/hook.py",
+        "timeout": 5
+      }
+    ],
+    "stop": [
+      {
+        "command": "python3 -BS \"${CURSOR_PLUGIN_ROOT}/scripts/hook.py\"",
+        "timeout": 5
+      }
+    ],
+    "sessionEnd": [
+      {
+        "command": "python3 -BS ./scripts/hook.py",
+        "timeout": 5
+      }
     ]
   }
 }

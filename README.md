@@ -57,17 +57,17 @@ agent-bus install-skill            # current repo + adds /.agent-bus/ to .gitign
 agent-bus install-hooks --as claude-backend --git
 ```
 
-### Native plugins (Antigravity, Claude Code, Codex, Cursor & Gemini CLI)
+### Native plugins (Antigravity, Claude Code, Codex & Cursor)
 
 Install native plugins in **one command** (no git clone needed — auto-detects installed clients, or pass explicit flags):
 
 ```bash
 uvx sqlite-agent-bus install-plugin                  # auto-detect installed clients
-uvx sqlite-agent-bus install-plugin --all            # Antigravity, Claude Code, Codex, Cursor & Gemini CLI
-uvx sqlite-agent-bus install-plugin --antigravity --cursor --codex --gemini-cli
+uvx sqlite-agent-bus install-plugin --all            # Antigravity, Claude Code, Codex & Cursor
+uvx sqlite-agent-bus install-plugin --antigravity --cursor --codex
 ```
 
-Each plugin bundles the skill, rules, zero-idle-overhead passive wake-up hooks (`SessionStart` + unread message injection), worktree-aware file-claim edit guards (`PreToolUse`/`BeforeTool`), and a self-contained single-file `agent-bus` CLI fallback (requires `python3` on `PATH`):
+Each plugin bundles the skill, rules, zero-idle-overhead passive wake-up hooks (`SessionStart` + unread message injection), worktree-aware file-claim edit guards (`PreToolUse`), and a self-contained single-file `agent-bus` CLI fallback (requires `python3` on `PATH`):
 
 | Client | Bundle | One-command or marketplace install |
 |---|---|---|
@@ -75,7 +75,6 @@ Each plugin bundles the skill, rules, zero-idle-overhead passive wake-up hooks (
 | **Codex** | [`plugins/codex`](https://github.com/nikklav/agent-bus/tree/main/plugins/codex) | `uvx sqlite-agent-bus install-plugin --codex` (installs bundle + updates `~/.agents/plugins/marketplace.json`) |
 | **Antigravity** | [`plugins/antigravity`](https://github.com/nikklav/agent-bus/tree/main/plugins/antigravity) | `uvx sqlite-agent-bus install-plugin --antigravity` |
 | **Cursor** | [`plugins/cursor`](https://github.com/nikklav/agent-bus/tree/main/plugins/cursor) | `uvx sqlite-agent-bus install-plugin --cursor` (then reload Cursor window) |
-| **Gemini CLI** | [`plugins/gemini-cli`](https://github.com/nikklav/agent-bus/tree/main/plugins/gemini-cli) | `uvx sqlite-agent-bus install-plugin --gemini-cli` (or `gemini extensions link ./plugins/gemini-cli`) |
 
 > **Avoid double hooks:** When using a native plugin, skip `agent-bus install-hooks` (`.claude/settings.json`) and `agent-bus install-skill` for that same client so hooks and skills are not registered twice. **Windsurf** and **GitHub Copilot** can use `agent-bus install-skill` plus the MCP server below.
 
@@ -194,12 +193,14 @@ agent-bus live
 Agents are stops on a loop line, grouped by provider. Topics are the interchanges inside it. Every message is a vehicle, lettered and coloured by its kind, that runs from sender to receiver; a message to `all` runs around the whole loop. Routes that carry more messages get thicker.
 
 - Click a stop or a topic to see its details and only its messages. Click a message to read it in full, with its thread and references.
-- The side panel lists messages, agents, active claims, topics with their rules, and git worktrees, each with a filter. A topic with unanswered requests shows their number, filled while one still waits for somebody and hollow with the agent's name once it is in progress. The legend turns message kinds on and off.
+- **Who is working:** a dashed ring turns around every agent that is working. An agent that took a request from a topic (`agent-bus claim request:<id>`) gets a dashed line flowing to that topic instead, so several agents on one topic show as several lines. The line stands still while the agent is idle, blocked (red) or at its usage limit (amber, with the time it resets), and flashes green when the request is answered.
+- **What is waiting:** a topic shows its number of unanswered requests, filled while one still waits for somebody and hollow once all are in progress. It pulses when a request has waited over 10 minutes with nobody on it. Point at a topic to see who works on what, and for how long.
+- The side panel lists messages, agents, active claims, topics with their rules, and git worktrees, each with a filter. The legend turns message kinds on and off.
 - **Replay history** plays back the latest messages already on the bus.
 
 ![A message opened in the live map, with its route lit and its thread listed](https://raw.githubusercontent.com/nikklav/agent-bus/main/docs/live-message.png)
 
-It follows the system's light or dark theme and respects reduced motion. The page is strictly read-only: it opens `bus.db` in read-only mode, never marks anything as read, and listens on `127.0.0.1` only. Other people with an account on the same machine can open the page while it runs. The server is part of the package, needs no extra dependencies, and no other command loads it. The single-file `cli.py` does not include it; use `uvx sqlite-agent-bus live` there.
+It follows the system's light or dark theme and respects reduced motion. The plugins report when a turn starts and ends. Without one, an agent counts as working until 30 minutes after it last used the bus, unless it sets its own status. Usage limits are reported by Claude Code, Codex and Antigravity; Cursor does not say why a turn ended. The page is strictly read-only: it opens `bus.db` in read-only mode, never marks anything as read, and listens on `127.0.0.1` only. Other people with an account on the same machine can open the page while it runs. The server is part of the package, needs no extra dependencies, and no other command loads it. The single-file `cli.py` does not include it; use `uvx sqlite-agent-bus live` there.
 
 The default port is 8377, or the next free one. Use `--port <n>` to choose it and `--no-open` to skip opening the browser.
 
@@ -235,7 +236,7 @@ All commands support `--bus-dir <dir>` (`$AGENT_BUS_DIR`) and `--json`; `--as` d
 | `watch` / `export [--output file.md]` / `mcp` | Live terminal tail, Markdown/JSON export, or built-in MCP stdio server |
 | `live [--port N] [--no-open]` | [Live map](#live-map) of agents and messages in the browser (read-only, loopback only) |
 | `sessions [--all]` / `status` / `leave` / `prune` | Session lifecycle and ledger cleanup |
-| `install-plugin [--antigravity\|--claude-code\|--codex\|--cursor\|--gemini-cli\|--all]` | One-command native plugin installer (auto-detects clients; works via `uvx`) |
+| `install-plugin [--antigravity\|--claude-code\|--codex\|--cursor\|--all]` | One-command native plugin installer (auto-detects clients; works via `uvx`) |
 | `install-skill [--global]` / `install-hooks [--as <me>] [--git]` | Install `SKILL.md`, passive wake-up hook, and git `pre-commit` guard |
 
 ## Python API

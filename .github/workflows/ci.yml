@@ -19,7 +19,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
           enable-cache: false
       - run: uv sync --dev
-      - run: uv run ruff check src tests scripts plugins/antigravity/scripts/hook.py plugins/claude-code/scripts/hook.py plugins/codex/scripts/hook.py plugins/cursor/scripts/hook.py plugins/gemini-cli/scripts/hook.py
-      - run: uv run ruff format --check src tests scripts plugins/antigravity/scripts/hook.py plugins/claude-code/scripts/hook.py plugins/codex/scripts/hook.py plugins/cursor/scripts/hook.py plugins/gemini-cli/scripts/hook.py
+      - run: uv run ruff check src tests scripts plugins/antigravity/scripts/hook.py plugins/claude-code/scripts/hook.py plugins/codex/scripts/hook.py plugins/cursor/scripts/hook.py
+      - run: uv run ruff format --check src tests scripts plugins/antigravity/scripts/hook.py plugins/claude-code/scripts/hook.py plugins/codex/scripts/hook.py plugins/cursor/scripts/hook.py
       - run: uv run pytest -v
       - run: uv build

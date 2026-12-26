@@ -28,6 +28,22 @@ def _state_path(payload: dict) -> str | None:
     )
 
 
+def _record_turn(payload: dict, status: str, reason: str = "") -> None:
+    try:
+        core.record_turn(
+            status,
+            reason=reason,
+            cwd=payload.get("cwd"),
+            workspace_paths=payload.get("workspace_roots"),
+            st_path=_state_path(payload),
+            cli_path=os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), "agent-bus"
+            ),
+        )
+    except Exception:
+        pass  # the status is a courtesy; unread messages still have to arrive
+
+
 def main() -> int:
     try:
         raw = sys.stdin.read()
@@ -48,6 +64,14 @@ def main() -> int:
             )
             if text:
                 return _emit({"additional_context": text})
+            return _emit({})
+
+        if event == "beforeSubmitPrompt":
+            _record_turn(payload, "active")
+            return _emit({"continue": True})
+
+        if event in ("stop", "sessionEnd"):
+            _record_turn(payload, "idle")
             return _emit({})
 
         if event == "preToolUse":
@@ -86,6 +110,7 @@ def main() -> int:
                     workspace_paths=roots,
                     st_path=st_path,
                 )
+            _record_turn(payload, "active")
             core.record_model(
                 payload.get("model"),
                 effort=payload.get("effort") or payload.get("reasoning_effort"),

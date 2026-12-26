@@ -46,6 +46,22 @@ def _transcript_path(payload: dict) -> str | None:
     return None
 
 
+def _record_turn(payload: dict, status: str, reason: str = "") -> None:
+    try:
+        core.record_turn(
+            status,
+            reason=reason,
+            cwd=payload.get("cwd"),
+            workspace_paths=payload.get("workspacePaths"),
+            st_path=_state_path(payload),
+            cli_path=os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), "agent-bus"
+            ),
+        )
+    except Exception:
+        pass  # the status is a courtesy; unread messages still have to arrive
+
+
 def main() -> int:
     event = ""
     try:
@@ -73,6 +89,7 @@ def main() -> int:
 
         if event == "PreInvocation":
             st_path = _state_path(payload)
+            _record_turn(payload, "active")
             core.record_model(
                 payload.get("model"),
                 effort=payload.get("effort") or payload.get("reasoning_effort"),
@@ -92,6 +109,11 @@ def main() -> int:
                 return _emit(
                     {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
                 )
+            return _emit({})
+
+        if event == "Stop":
+            reason = core.limit_reason(payload.get("error"))
+            _record_turn(payload, "limited" if reason else "idle", reason)
             return _emit({})
 
         if event == "PreToolUse":

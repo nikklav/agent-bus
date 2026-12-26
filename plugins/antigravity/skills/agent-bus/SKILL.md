@@ -1,6 +1,6 @@
 ---
 name: agent-bus
-description: "Coordinate and exchange messages with other AI coding agents (Claude Code, Codex, Antigravity, Cursor, Windsurf, Gemini CLI) working on the same repository through a shared SQLite ledger (agent-bus). Use when asked to message, hand off to, review with, claim files alongside, or coordinate with another agent session."
+description: "Coordinate and exchange messages with other AI coding agents (Claude Code, Codex, Antigravity, Cursor, Windsurf) working on the same repository through a shared SQLite ledger (agent-bus). Use when asked to message, hand off to, review with, claim files alongside, or coordinate with another agent session."
 ---
 
 # Cross-agent coordination (`agent-bus`)

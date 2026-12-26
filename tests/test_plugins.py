@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_bus import __version__, install_plugin
+from agent_bus import AgentBus, __version__, install_plugin
 from agent_bus import main as cli_main
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -94,6 +94,10 @@ def test_manifests_and_marketplaces_are_valid() -> None:
         "UserPromptSubmit",
         "PreToolUse",
         "PostToolUse",
+        "Stop",
+        "StopFailure",
+        "Interrupt",
+        "SessionEnd",
     }
 
     cc_mkt = json.loads(
@@ -121,6 +125,10 @@ def test_manifests_and_marketplaces_are_valid() -> None:
         "UserPromptSubmit",
         "PreToolUse",
         "PostToolUse",
+        "Stop",
+        "Interrupt",
+        "SessionEnd",
+        "PostModelRequest",
     }
 
     codex_mkt = json.loads(
@@ -148,7 +156,14 @@ def test_manifests_and_marketplaces_are_valid() -> None:
         (cursor_root / "hooks" / "hooks.json").read_text(encoding="utf-8")
     )
     assert cursor_hooks["version"] == 1
-    assert set(cursor_hooks["hooks"]) == {"sessionStart", "preToolUse", "postToolUse"}
+    assert set(cursor_hooks["hooks"]) == {
+        "sessionStart",
+        "beforeSubmitPrompt",
+        "preToolUse",
+        "postToolUse",
+        "stop",
+        "sessionEnd",
+    }
 
     cursor_mkt = json.loads(
         (REPO_ROOT / ".cursor-plugin" / "marketplace.json").read_text(encoding="utf-8")
@@ -159,23 +174,6 @@ def test_manifests_and_marketplaces_are_valid() -> None:
         REPO_ROOT / cursor_mkt["plugins"][0]["source"]
     ).resolve() == cursor_root.resolve()
 
-    # Gemini CLI
-    gem_root = PLUGINS_DIR / "gemini-cli"
-    gem = json.loads((gem_root / "gemini-extension.json").read_text(encoding="utf-8"))
-    assert gem["name"] == "agent-bus"
-    assert gem["version"] == __version__
-    assert (gem_root / "GEMINI.md").is_file()
-    assert (gem_root / "skills" / "agent-bus" / "SKILL.md").is_file()
-    gem_hooks = json.loads(
-        (gem_root / "hooks" / "hooks.json").read_text(encoding="utf-8")
-    )
-    assert set(gem_hooks["hooks"]) == {
-        "SessionStart",
-        "BeforeAgent",
-        "BeforeTool",
-        "AfterTool",
-    }
-
 
 @_REPO_ONLY
 def test_routing_and_role_rules_are_the_same_in_every_skill() -> None:
@@ -185,15 +183,13 @@ def test_routing_and_role_rules_are_the_same_in_every_skill() -> None:
 
     source = section(REPO_ROOT / "skills" / "agent-bus" / "SKILL.md")
     copies = sorted(PLUGINS_DIR.glob("*/skills/agent-bus/SKILL.md"))
-    assert len(copies) == 5
+    assert len(copies) == 4
     for copy in copies:
         assert section(copy) == source, copy
 
 
 @_REPO_ONLY
-@pytest.mark.parametrize(
-    "client", ["antigravity", "claude-code", "codex", "cursor", "gemini-cli"]
-)
+@pytest.mark.parametrize("client", ["antigravity", "claude-code", "codex", "cursor"])
 def test_bundled_scripts_match_source(client: str) -> None:
     bundled_cli = PLUGINS_DIR / client / "scripts" / "agent-bus"
     bundled_core = PLUGINS_DIR / client / "scripts" / "_hook_core.py"
@@ -1132,8 +1128,7 @@ def test_codex_hook_lifecycle(tmp_path: Path) -> None:
 
 
 @_REPO_ONLY
-def test_cursor_and_gemini_cli_hook_lifecycles(tmp_path: Path) -> None:
-    # --- Cursor ---
+def test_cursor_hook_lifecycle(tmp_path: Path) -> None:
     c_plugin = PLUGINS_DIR / "cursor"
     c_hook = c_plugin / "scripts" / "hook.py"
     c_cli = c_plugin / "scripts" / "agent-bus"
@@ -1209,65 +1204,142 @@ def test_cursor_and_gemini_cli_hook_lifecycles(tmp_path: Path) -> None:
     assert c_conflict["permission"] == "ask"
     assert "claude-be" in c_conflict["user_message"]
 
-    # --- Gemini CLI ---
-    g_plugin = PLUGINS_DIR / "gemini-cli"
-    g_hook = g_plugin / "scripts" / "hook.py"
-    g_env = {"GEMINI_EXTENSION_DATA": str(data)}
-    g_base = {"session_id": "gem-1", "cwd": str(repo)}
 
-    g_ss = json.loads(
-        _run_hook(
-            g_hook,
-            {**g_base, "hook_event_name": "SessionStart"},
-            cwd=repo,
-            env_extra=g_env,
-        ).stdout
-    )
-    assert g_ss["decision"] == "allow"
-    assert "claude-be" in g_ss["additionalContext"]
+@pytest.mark.parametrize(
+    ("client", "start", "tool", "end"),
+    [
+        ("claude-code", "UserPromptSubmit", "PostToolUse", "Stop"),
+        ("claude-code", "UserPromptSubmit", "PostToolUse", "Interrupt"),
+        ("codex", "UserPromptSubmit", "PostToolUse", "Stop"),
+        ("cursor", "beforeSubmitPrompt", "postToolUse", "stop"),
+        ("antigravity", "PreInvocation", "PostToolUse", "Stop"),
+    ],
+)
+def test_status_follows_the_turn(
+    tmp_path: Path, client: str, start: str, tool: str, end: str
+) -> None:
+    repo, data = tmp_path / "repo", tmp_path / "data"
+    (repo / ".git").mkdir(parents=True)
+    data.mkdir()
+    scripts = PLUGINS_DIR / client / "scripts"
+    env = {
+        "CLAUDE_PLUGIN_DATA": str(data),
+        "PLUGIN_DATA": str(data),
+        "XDG_STATE_HOME": str(data),
+        "HOME": str(tmp_path),
+    }
+    bus = AgentBus(str(repo / ".agent-bus"))
 
-    _run_cli(c_cli, repo, "register", "--name", "gem-ops", "--provider", "gemini-cli")
-    _run_cli(c_cli, repo, "send", "--as", "claude-be", "--to", "gem-ops", "Gemini ping")
-    _run_hook(
-        g_hook,
-        {
-            **g_base,
-            "hook_event_name": "AfterTool",
-            "tool_name": "run_shell_command",
-            "tool_input": {
-                "command": "agent-bus register --name gem-ops --provider gemini-cli"
-            },
-            "tool_response": {"success": True},
-        },
-        cwd=repo,
-        env_extra=g_env,
-    )
-    g_ba = json.loads(
-        _run_hook(
-            g_hook,
-            {**g_base, "hook_event_name": "BeforeAgent"},
-            cwd=repo,
-            env_extra=g_env,
-        ).stdout
-    )
-    assert g_ba["decision"] == "allow"
-    assert "Gemini ping" in g_ba["additionalContext"]
+    def fire(event: str, **extra: object) -> dict:
+        payload = {
+            **{"session_id": "s1", "conversation_id": "s1", "conversationId": "s1"},
+            **{"hook_event_name": event, "hookEventName": event, "cwd": str(repo)},
+            **{"workspace_roots": [str(repo)], "workspacePaths": [str(repo)]},
+            **extra,
+        }
+        out = _run_hook(scripts / "hook.py", payload, cwd=repo, env_extra=env)
+        return json.loads(out.stdout or "{}")
 
-    g_bt = json.loads(
-        _run_hook(
-            g_hook,
+    def status() -> str:
+        return bus.list_sessions()[0]["status"]
+
+    bus.register(name="me", provider=client)
+    command = {"command": f"agent-bus register --name me --provider {client}"}
+    call = {"name": "run_command", "args": {"CommandLine": command["command"]}}
+    fire(tool, tool_name="Bash", tool_input=command, toolCall=call)
+    assert status() == "active"
+    # Ending a turn must never tell the app to keep going.
+    assert not {"decision", "followup_message"} & set(fire(end))
+    assert status() == "idle"
+    fire(start)
+    assert status() == "active"
+
+    # "blocked" is the agent's own word, so turns do not overwrite it.
+    bus.update_status(session_ref="me", status="blocked")
+    fire(end)
+    fire(start)
+    assert status() == "blocked"
+    # A session that left does not come back by itself.
+    bus.leave(session_ref="me")
+    fire(end)
+    assert bus.list_sessions(include_all=True)[0]["status"] == "done"
+
+
+@pytest.mark.parametrize(
+    ("client", "failure", "start"),
+    [
+        (
+            "claude-code",
             {
-                **g_base,
-                "hook_event_name": "BeforeTool",
-                "tool_name": "write_file",
-                "tool_input": {"path": "src/db/migrations.py"},
+                "hook_event_name": "StopFailure",
+                "error": "rate_limit",
+                "last_assistant_message": "You've hit your limit · resets 3pm",
             },
-            cwd=repo,
-            env_extra=g_env,
-        ).stdout
-    )
-    assert g_bt["decision"] == "deny"
-    assert "claude-be" in g_bt["reason"]
+            "UserPromptSubmit",
+        ),
+        (
+            "codex",
+            {
+                "hook_event_name": "PostModelRequest",
+                "status": "failed",
+                "error": "You've hit your usage limit · resets 3pm",
+            },
+            "UserPromptSubmit",
+        ),
+        (
+            "antigravity",
+            {
+                "hookEventName": "Stop",
+                "terminationReason": "ERROR",
+                "error": "Quota exceeded, resets 3pm",
+            },
+            "PreInvocation",
+        ),
+    ],
+)
+def test_usage_limit_shows_until_the_next_turn(
+    tmp_path: Path, client: str, failure: dict, start: str
+) -> None:
+    (tmp_path / ".git").mkdir()
+    bus = AgentBus(str(tmp_path / ".agent-bus"))
+    bus.register(name="peer", provider="codex")
+    bus.register(name="me", provider=client, summary="Parser")
+    data = str(tmp_path)
+    env = {"CLAUDE_PLUGIN_DATA": data, "PLUGIN_DATA": data, "HOME": data}
+    env["AGENT_BUS_AS"] = "me"
+
+    def fire(event: dict) -> dict:
+        ids = {"session_id": "s1", "conversationId": "s1"}
+        hook = PLUGINS_DIR / client / "scripts" / "hook.py"
+        payload = {**ids, "cwd": data, "workspacePaths": [data], **event}
+        _run_hook(hook, payload, cwd=tmp_path, env_extra=env)
+        return next(s for s in bus.list_sessions() if s["name"] == "me")
+
+    fire({"hook_event_name": start, "hookEventName": start})
+    fire(failure)
+    # Closing the turn afterwards does not hide why it ended.
+    me = fire({"hook_event_name": "Stop", "hookEventName": "Stop"})
+    assert me["status"] == "limited"
+    assert me["summary"].endswith("resets 3pm | Parser")
+    sent = bus.send(from_ref="peer", to_ref="me", body="hi")
+    assert "resets 3pm" in sent["target_warning"]
+    me = fire({"hook_event_name": start, "hookEventName": start})
+    assert (me["status"], me["summary"]) == ("active", "Parser")
+
+
+def test_claude_stays_active_while_its_subagents_run(tmp_path: Path) -> None:
+    (tmp_path / ".git").mkdir()
+    bus = AgentBus(str(tmp_path / ".agent-bus"))
+    bus.register(name="me", provider="claude-code")
+    env = {"CLAUDE_PLUGIN_DATA": str(tmp_path), "AGENT_BUS_AS": "me"}
+    hook = PLUGINS_DIR / "claude-code" / "scripts" / "hook.py"
+    for task, expected in (("subagent", "active"), ("shell", "idle")):
+        payload = {
+            **{"session_id": "s1", "cwd": str(tmp_path), "hook_event_name": "Stop"},
+            "background_tasks": [{"id": "1", "type": task, "status": "running"}],
+        }
+        _run_hook(hook, payload, cwd=tmp_path, env_extra=env)
+        assert bus.list_sessions()[0]["status"] == expected
 
 
 def test_install_plugin_all_auto_detect_codex_merge_and_cli(
@@ -1298,7 +1370,6 @@ def test_install_plugin_all_auto_detect_codex_merge_and_cli(
         "claude-code",
         "codex",
         "cursor",
-        "gemini-cli",
     }
 
     for client, item in by_client.items():
@@ -1383,7 +1454,7 @@ def test_install_plugin_all_auto_detect_codex_merge_and_cli(
     home3 = tmp_path / "home3"
     home3.mkdir()
     monkeypatch.setenv("HOME", str(home3))
-    rc = cli_main(["install-plugin", "--cursor", "--gemini", "--json"])
+    rc = cli_main(["install-plugin", "--cursor", "--codex", "--json"])
     assert rc == 0
     cli_out = json.loads(capsys.readouterr().out)
-    assert [i["client"] for i in cli_out["installed"]] == ["cursor", "gemini-cli"]
+    assert [i["client"] for i in cli_out["installed"]] == ["codex", "cursor"]

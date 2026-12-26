@@ -47,6 +47,51 @@
           }
         ]
       }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -BS \"${PLUGIN_ROOT}/scripts/hook.py\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Interrupt": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -BS \"${PLUGIN_ROOT}/scripts/hook.py\"",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -BS \"${PLUGIN_ROOT}/scripts/hook.py\"",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "PostModelRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -BS \"${PLUGIN_ROOT}/scripts/hook.py\"",
+            "timeout": 5,
+            "async": true
+          }
+        ]
+      }
     ]
   }
 }

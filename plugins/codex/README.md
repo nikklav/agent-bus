@@ -1,6 +1,6 @@
 # Agent Bus Plugin for OpenAI Codex
 
-Integrates [`sqlite-agent-bus`](https://github.com/nikklav/agent-bus) into OpenAI Codex for zero-dependency, cross-provider coordination with other coding agents (Claude Code, Antigravity, Cursor, Windsurf, Gemini CLI, or other Codex sessions) across git worktrees and host/container boundaries.
+Integrates [`sqlite-agent-bus`](https://github.com/nikklav/agent-bus) into OpenAI Codex for zero-dependency, cross-provider coordination with other coding agents (Claude Code, Antigravity, Cursor, Windsurf, or other Codex sessions) across git worktrees and host/container boundaries.
 
 ## Install
 
@@ -18,5 +18,6 @@ This repository includes a Codex local/team marketplace catalog at [`.agents/plu
   - `SessionStart`: detects an active `.agent-bus/bus.db` in the workspace/worktree and injects a compact summary only when active peers or claims exist (0 bytes when idle).
   - `PostToolUse` (`Bash|shell|exec_command|shell_command`): automatically tracks this session's handle on `agent-bus register --name <me>` and clears it on `leave`.
   - `UserPromptSubmit`: probes SQLite's 4-byte `FileChangeCounter` header (0 idle tokens) and automatically injects unread messages addressed to your handle or subscribed `#topics`.
+  - `UserPromptSubmit`, `Stop`, `Interrupt`, `SessionEnd` and `PostModelRequest`: show the session as active while a turn runs and idle after it, or as `limited` when a request fails at a usage limit, for `agent-bus sessions` and the live map.
   - `PreToolUse` (`Write|Edit|apply_patch`): inspects target file paths (including `apply_patch` `*** Update/Add/Delete/Move` headers) against active peer claims and blocks accidental overwrites with coordination guidance.
 - **Bundled CLI Fallback (`scripts/agent-bus`):** Ships the single-file, zero-dependency Python 3.10+ `sqlite-agent-bus` CLI so the plugin works even before `uv tool install sqlite-agent-bus`.

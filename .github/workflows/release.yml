@@ -23,8 +23,8 @@ jobs:
       - name: Test
         run: |
           uv sync --dev
-          uv run ruff check src tests scripts plugins/antigravity/scripts/hook.py plugins/claude-code/scripts/hook.py plugins/codex/scripts/hook.py plugins/cursor/scripts/hook.py plugins/gemini-cli/scripts/hook.py
-          uv run ruff format --check src tests scripts plugins/antigravity/scripts/hook.py plugins/claude-code/scripts/hook.py plugins/codex/scripts/hook.py plugins/cursor/scripts/hook.py plugins/gemini-cli/scripts/hook.py
+          uv run ruff check src tests scripts plugins/antigravity/scripts/hook.py plugins/claude-code/scripts/hook.py plugins/codex/scripts/hook.py plugins/cursor/scripts/hook.py
+          uv run ruff format --check src tests scripts plugins/antigravity/scripts/hook.py plugins/claude-code/scripts/hook.py plugins/codex/scripts/hook.py plugins/cursor/scripts/hook.py
           uv run pytest -q
 
       - name: Build

@@ -18,7 +18,9 @@
 </header>
 <main>
   <section id="map" aria-label="Live map of agents and messages">
-    <canvas id="map-base" aria-hidden="true"></canvas>
+    <canvas id="map-lines" aria-hidden="true"></canvas>
+    <canvas id="map-flow" aria-hidden="true"></canvas>
+    <canvas id="map-marks" aria-hidden="true"></canvas>
     <canvas id="map-traffic" aria-hidden="true"></canvas>
     <div id="notice" hidden></div>
     <div id="tooltip" hidden></div>
@@ -44,13 +46,16 @@
 <footer>
   <div id="kinds" role="group" aria-label="Message kinds to show"></div>
   <ul id="states" aria-label="Stop symbols">
-    <li><i class="stop active"></i>active</li>
+    <li><i class="stop working"></i>working</li>
+    <li><i class="stop taken"></i>on a request</li>
     <li><i class="stop idle"></i>idle</li>
     <li><i class="stop blocked"></i>blocked</li>
+    <li><i class="stop limited"></i>at a usage limit</li>
     <li><i class="stop past"></i>left or silent 2 h</li>
     <li><i class="claim"></i>holds claims</li>
-    <li><i class="open">2</i>unanswered requests</li>
+    <li><i class="open">2</i>requests waiting</li>
     <li><i class="open taken">2</i>all in progress</li>
+    <li><i class="open late">2</i>waiting over 10 min</li>
   </ul>
 </footer>
 </body>

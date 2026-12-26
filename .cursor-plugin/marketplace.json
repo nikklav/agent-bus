@@ -5,7 +5,7 @@
   },
   "metadata": {
     "description": "Official Cursor plugin for sqlite-agent-bus — zero-dependency SQLite coordination across AI coding agents, git worktrees, and containers.",
-    "version": "0.7.6"
+    "version": "0.8.0"
   },
   "plugins": [
     {

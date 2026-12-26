@@ -37,6 +37,13 @@
           }
         ]
       }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 -BS ./scripts/hook.py",
+        "timeout": 5
+      }
     ]
   }
 }

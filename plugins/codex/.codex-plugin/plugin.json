@@ -1,6 +1,6 @@
 {
   "name": "agent-bus",
-  "version": "0.7.6",
+  "version": "0.8.0",
   "description": "Cross-agent SQLite coordination bus for AI coding agents across apps, git worktrees, and containers — with passive wake-up hooks, file-claim guards, shared scratchpad notes, and #topic messaging.",
   "author": {
     "name": "Nik Klavžar",

@@ -7,6 +7,9 @@ export const KINDS = {
 export const MAX_MESSAGES = 5000;
 const SNAPSHOT_SIZE = 500;
 const PAST_AFTER_MS = 2 * 3600 * 1000;
+// Apps without turn hooks leave an agent "active" for good, so after this long
+// without a sign of life it no longer counts as working.
+const QUIET_AFTER_MS = 30 * 60 * 1000;
 
 export class Model {
   constructor() {
@@ -19,6 +22,7 @@ export class Model {
     this.project = "";
     this.agents = new Map();
     this.claims = [];
+    this.jobs = []; // requests in progress: {id, agent, topic, since, title}
     this.topics = new Map(); // topics with rules, by name
     this.worktrees = [];
     this.messages = []; // oldest first
@@ -48,8 +52,9 @@ export class Model {
     this.messages.forEach(prepare);
   }
 
-  /** Apply one incremental event; returns the messages it added. */
+  /** Apply one incremental event; returns new messages and the jobs it finished. */
   apply(changes) {
+    const jobs = this.jobs;
     changes.agents?.forEach((agent) => this.#putAgent(agent));
     changes.seen?.forEach(([id, at]) => {
       const agent = this.agents.get(id);
@@ -59,8 +64,8 @@ export class Model {
     if (changes.claims) this.#setClaims(changes.claims);
     if (changes.topics) this.#setTopics(changes.topics);
     if (changes.worktrees) this.worktrees = changes.worktrees;
-    if (changes.acked) {
-      const acked = new Set(changes.acked);
+    const acked = new Set(changes.acked);
+    if (acked.size) {
       const first = Math.min(...changes.acked);
       for (let i = this.messages.length - 1; i >= 0 && this.messages[i].id >= first; i--) {
         if (acked.has(this.messages[i].id)) this.messages[i].acked = 1;
@@ -78,7 +83,7 @@ export class Model {
       this.messages = this.messages.slice(-MAX_MESSAGES);
       this.hasOlder = true;
     }
-    return added;
+    return { added, finished: jobs.filter((job) => acked.has(job.id)) };
   }
 
   addOlder({ messages, more }) {
@@ -118,24 +123,44 @@ export class Model {
   /** Leases expire by the clock, without any change to the ledger. */
   countClaims() {
     for (const agent of this.agents.values()) agent.holds = 0;
-    const takers = new Map();
+    this.jobs = [];
     for (const claim of this.liveClaims()) {
       const agent = this.agents.get(claim.session_id);
-      if (agent) agent.holds += 1;
-      if (claim.topic) takers.set(claim.topic, [...takers.get(claim.topic) ?? [], this.nameOf(claim.session_id)]);
+      if (claim.topic) {
+        const id = Number(claim.resource.slice("request:".length));
+        const request = this.topics.get(claim.topic)?.requests.find((r) => r.id === id);
+        this.jobs.push({
+          id, agent: claim.session_id, topic: claim.topic,
+          since: Date.parse(claim.claimed_at), title: request?.title ?? "",
+        });
+      } else if (agent) agent.holds += 1;
     }
+    this.jobs.sort((a, b) => a.since - b.since);
+    const taken = new Set(this.jobs.map((job) => job.id));
     for (const topic of this.topics.values()) {
-      const names = takers.get(topic.name) ?? [];
-      topic.taken = names.length;
-      topic.progress = !names.length ? "" : topic.open > 1
-        ? `${names.length} of ${topic.open} in progress` : `in progress: ${names[0]}`;
+      topic.taken = this.jobs.filter((job) => job.topic === topic.name).length;
+      topic.waiting = topic.requests.filter((request) => !taken.has(request.id));
+      topic.waitingSince = topic.waiting.length ? Date.parse(topic.waiting[0].created_at) : Infinity;
     }
+  }
+
+  /** "limited", "blocked", "working", "idle", "left" or "silent". */
+  stateOf(agent, now = Date.now()) {
+    if (agent.status === "done") return "left";
+    if (this.isPast(agent, now)) return "silent";
+    if (agent.status === "active") return now - agent.seenAt > QUIET_AFTER_MS ? "idle" : "working";
+    return agent.status;
   }
 
   /** Name of the agent working on a request, or "" while nobody has taken it. */
   takerOf(message) {
     const claim = !message.acked && this.liveClaims().find((c) => c.resource === `request:${message.id}`);
     return claim ? this.nameOf(claim.session_id) : "";
+  }
+
+  /** When an agent at its usage limit can go on, in the app's words. */
+  resetOf(agent) {
+    return agent.status === "limited" ? /\bresets? [^|]*?(?= \||$)/i.exec(agent.summary)?.[0] ?? "" : "";
   }
 
   isPast(agent, now = Date.now()) {

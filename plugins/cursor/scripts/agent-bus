@@ -25,7 +25,7 @@ import os
 import sys
 import time
 
-__version__ = "0.7.6"
+__version__ = "0.8.0"
 
 _ASCII_LOWER_ALNUM = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
 _NAME_CHARS = _ASCII_LOWER_ALNUM | frozenset("_-")
@@ -34,6 +34,8 @@ _SCHEME_CHARS = _ASCII_LOWER_ALNUM | frozenset("_-")
 _SQLITE_MAGIC = b"SQLite format 3\x00"
 
 VALID_STATUSES = ("active", "idle", "blocked", "done")
+# Only hooks set the status "limited"; the reason then precedes the summary.
+LIMIT_SEPARATOR = " | "
 VALID_KINDS = (
     "note",
     "request",
@@ -1328,7 +1330,7 @@ def install_hooks(
     }
 
 
-PLUGIN_CLIENTS = ("antigravity", "claude-code", "codex", "cursor", "gemini-cli")
+PLUGIN_CLIENTS = ("antigravity", "claude-code", "codex", "cursor")
 _LOGO_CLIENTS = frozenset({"antigravity", "codex"})
 
 
@@ -1375,10 +1377,6 @@ def _detect_installed_plugin_clients(home_dir: str) -> list[str]:
         found.append("codex")
     if os.path.isdir(os.path.join(home_dir, ".cursor")):
         found.append("cursor")
-    if os.path.isdir(os.path.join(home_dir, ".gemini", "extensions")) or shutil.which(
-        "gemini"
-    ):
-        found.append("gemini-cli")
     return found
 
 
@@ -1391,8 +1389,6 @@ def _default_plugin_dest(client: str, home_dir: str) -> str:
         return os.path.join(home_dir, ".agents", "plugins", "agent-bus")
     if client == "cursor":
         return os.path.join(home_dir, ".cursor", "plugins", "local", "agent-bus")
-    if client == "gemini-cli":
-        return os.path.join(home_dir, ".gemini", "extensions", "agent-bus")
     raise ValueError(f"unknown plugin client {client!r}")
 
 
@@ -1510,7 +1506,7 @@ def install_plugin(
     target_dir: str | None = None,
     home_dir: str | None = None,
 ) -> dict:
-    """Install native agent-bus plugin bundles for Antigravity, Claude Code, Codex, Cursor, and/or Gemini CLI."""
+    """Install native agent-bus plugin bundles for Antigravity, Claude Code, Codex, and/or Cursor."""
     home = os.path.abspath(os.path.expanduser(home_dir or "~"))
     assets_root, core_path, logo_path = _locate_plugin_assets_root()
     cli_path = os.path.abspath(__file__)
@@ -1521,9 +1517,7 @@ def install_plugin(
     elif clients:
         for raw in clients:
             c = raw.strip().lower()
-            if c == "gemini":
-                c = "gemini-cli"
-            elif c == "claude":
+            if c == "claude":
                 c = "claude-code"
             if c not in PLUGIN_CLIENTS:
                 raise ValueError(
@@ -1536,7 +1530,7 @@ def install_plugin(
         if not selected:
             raise ValueError(
                 "no supported coding-agent directories detected; pass one or more of "
-                "--antigravity, --claude-code, --codex, --cursor, --gemini-cli, or --all"
+                "--antigravity, --claude-code, --codex, --cursor, or --all"
             )
 
     if target_dir and len(selected) != 1:
@@ -2280,6 +2274,35 @@ class AgentBus:
             )
         )
 
+    def set_turn(self, *, session_ref: str, status: str, reason: str = "") -> None:
+        """Record what an app's hooks report: a turn runs ("active"), it ended
+        ("idle"), or it ended because the usage limit is reached ("limited").
+
+        While limited, ``reason`` stands in front of the summary. The next turn ends
+        that. ``blocked`` is the agent's own word, so turns leave it alone.
+        """
+
+        def _op(conn) -> None:
+            row = conn.execute(
+                "SELECT status, summary FROM sessions WHERE name = ? AND status != 'done'",
+                (session_ref,),
+            ).fetchone()
+            if row is None:
+                return
+            old, summary, new = row["status"], row["summary"], status
+            if old == "limited" and status != "idle":
+                summary = summary.partition(LIMIT_SEPARATOR)[2]
+            if status == "limited":
+                summary = f"{reason}{LIMIT_SEPARATOR}{summary}"
+            elif old == "blocked" or (old == "limited" and status == "idle"):
+                new = old
+            conn.execute(
+                "UPDATE sessions SET status = ?, summary = ?, heartbeat_at = ? WHERE name = ?",
+                (new, summary, _iso(), session_ref),
+            )
+
+        self._run_write(_op)
+
     def list_worktrees(self) -> list[dict]:
         """Return the repo's git worktrees with the live sessions working in each."""
         trees = _git_worktrees(self.bus_dir)
@@ -2443,6 +2466,9 @@ class AgentBus:
                 target_name = target["name"]
                 if target["status"] == "done":
                     target_warning = f"peer {target_name!r} has left (status=done)"
+                elif target["status"] == "limited":
+                    reason = target["summary"].partition(LIMIT_SEPARATOR)[0]
+                    target_warning = f"{target_name} is out of usage and reads this once it can run again: {reason}"
                 else:
                     try:
                         age_s = now_s - _parse_iso_epoch(target["heartbeat_at"])
@@ -4408,11 +4434,11 @@ def _print_sync(
         role = f" | {p['role']}" if p.get("role") else ""
         summary = f" — {p['summary']}" if p.get("summary") else ""
         rest = f"{topics}{role}{summary}"
-        # A peer turns idle after every turn; only being blocked is news.
-        blocked = "blocked" if p["status"] == "blocked" else ""
+        # A peer turns idle after every turn; only being stuck is news.
+        stuck = p["status"] if p["status"] in ("blocked", "limited") else ""
         age = _age_str(p["heartbeat_at"], now_s)
         sections["peers"][p["name"]] = (
-            blocked + rest,
+            stuck + rest,
             f"  {p['name']} ({p['provider']}) {p['status']} {age}{rest}",
         )
     for c in snap["claims"]:
@@ -4723,7 +4749,7 @@ def build_parser():
 
     ipl = sub.add_parser(
         "install-plugin",
-        help="Install native plugin bundle(s) for Antigravity, Claude Code, Codex, Cursor, or Gemini CLI",
+        help="Install native plugin bundle(s) for Antigravity, Claude Code, Codex, or Cursor",
     )
     ipl.add_argument("--antigravity", action="store_true")
     ipl.add_argument(
@@ -4731,7 +4757,6 @@ def build_parser():
     )
     ipl.add_argument("--codex", action="store_true")
     ipl.add_argument("--cursor", action="store_true")
-    ipl.add_argument("--gemini-cli", "--gemini", dest="gemini_cli", action="store_true")
     ipl.add_argument("--all", dest="install_all", action="store_true")
     ipl.add_argument("--target-dir", default=None)
 
@@ -5011,8 +5036,6 @@ _CMD_SPECS: dict[str, tuple[dict[str, tuple[str, str]], dict[str, object]]] = {
             "--claude": ("claude_code", "bool"),
             "--codex": ("codex", "bool"),
             "--cursor": ("cursor", "bool"),
-            "--gemini-cli": ("gemini_cli", "bool"),
-            "--gemini": ("gemini_cli", "bool"),
             "--all": ("install_all", "bool"),
             "--target-dir": ("target_dir", "str"),
         },
@@ -5021,7 +5044,6 @@ _CMD_SPECS: dict[str, tuple[dict[str, tuple[str, str]], dict[str, object]]] = {
             "claude_code": False,
             "codex": False,
             "cursor": False,
-            "gemini_cli": False,
             "install_all": False,
             "target_dir": None,
         },
@@ -5389,7 +5411,6 @@ def main(argv: list[str] | None = None) -> int:
                     (args.claude_code, "claude-code"),
                     (args.codex, "codex"),
                     (args.cursor, "cursor"),
-                    (args.gemini_cli, "gemini-cli"),
                 )
                 if flag
             ]

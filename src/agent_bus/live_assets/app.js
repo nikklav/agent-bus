@@ -41,6 +41,13 @@ function ago(ms) {
   return `${Math.floor(s / 86400)} d ago`;
 }
 
+/** How long something has lasted, in words. */
+function lasting(ms) {
+  const minutes = Math.floor((Date.now() - ms) / 60_000);
+  if (minutes < 1) return "under 1 min";
+  return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+}
+
 const timeOnly = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 const dayAndTime = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 const midnight = () => new Date().setHours(0, 0, 0, 0);
@@ -48,8 +55,10 @@ let today = midnight();
 const clock = (ms) => (ms ? (ms >= today ? timeOnly : dayAndTime).format(ms) : "");
 const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
 const badge = (kind) => h("span", { className: "badge", data: { kind }, title: kind }, KINDS[kind]);
-const stateOf = (agent) => (agent.status === "done" ? "left" : agent.past ? "silent" : agent.status);
-const stopClass = (agent) => `stop ${agent.past ? "past" : agent.status}`;
+const stateName = (state) => (state === "limited" ? "at a usage limit" : state);
+const jobsOf = (agent) => model.jobs.filter((job) => job.agent === agent.id);
+const stopClass = (agent) =>
+  `stop ${agent.past ? "past" : agent.state === "working" && jobsOf(agent).length ? "taken" : agent.state}`;
 
 // -- virtual list ----------------------------------------------------------
 
@@ -165,9 +174,19 @@ function messageRow(row, message) {
     [inProgress(message), message.subject || message.preview].filter(Boolean).join(". "));
 }
 
+/** An agent's state, with the topics it took requests from. */
+function doing(agent) {
+  const topics = [...new Set(jobsOf(agent).map((job) => `#${job.topic}`))].join(", ");
+  const state = stateName(agent.state);
+  if (!topics) return state;
+  return agent.state === "working" ? `working on ${topics}` : `${state} with ${topics} unfinished`;
+}
+
+const progressOf = (topic) => (topic.taken ? `${topic.taken} of ${topic.open} in progress` : "");
+
 function agentRow(row, agent) {
   cells(row, { className: stopClass(agent) }, agent.name, ago(agent.seenAt),
-    [`${agent.model || agent.provider}, ${stateOf(agent)}`, agent.summary || agent.role].filter(Boolean).join(". "));
+    [`${agent.model || agent.provider}, ${doing(agent)}`, agent.summary || agent.role].filter(Boolean).join(". "));
 }
 
 function claimRow(row, claim) {
@@ -176,19 +195,20 @@ function claimRow(row, claim) {
     [model.nameOf(claim.session_id), claim.note].filter(Boolean).join(": "));
 }
 
+const STATES = ["blocked", "limited", "working", "idle", "silent", "left"]; // in order of interest
 const audience = (who) => (who === "everyone" || who === "subscribers" ? who : `role ${who.split(",").join(" or ")}`);
 const agentsIn = (path) => [...model.agents.values()].filter((a) => !a.past && a.worktree === path);
 
 function topicRow(row, topic) {
   const symbol = topic.open > topic.taken ? "open" : "open taken";
   cells(row, topic.open ? { className: symbol, text: topic.open } : { className: "topic" }, `#${topic.name}`,
-    topic.progress || plural(topic.members, "agent"),
+    progressOf(topic) || plural(topic.members, "agent"),
     topic.purpose || (topic.deliver ? `Delivered to ${audience(topic.deliver)}` : "No rules"));
 }
 
 function worktreeRow(row, tree) {
   const here = tree.agents.map((a) => a.name).join(", ");
-  cells(row, { className: tree.agents.length ? "stop active" : "stop past" }, tree.path.split("/").pop(),
+  cells(row, { className: tree.agents.length ? "stop" : "stop past" }, tree.path.split("/").pop(),
     tree.exists ? tree.main ? "main checkout" : "" : "folder missing",
     `${here || "Nobody working here"}. ${tree.branch || "No branch"}`);
 }
@@ -244,7 +264,7 @@ function refreshPanel() {
   } else if (tab === "agents") {
     items = [...model.agents.values()]
       .filter((a) => `${a.name} ${a.provider} ${a.model} ${a.role} ${a.summary} ${a.branch}`.toLowerCase().includes(query))
-      .sort((a, b) => a.past - b.past || a.name.localeCompare(b.name));
+      .sort((a, b) => STATES.indexOf(a.state) - STATES.indexOf(b.state) || a.name.localeCompare(b.name));
     fill = agentRow;
     empty = model.agents.size ? "No agents match." : "No agents have registered.";
   } else if (tab === "topics") {
@@ -309,22 +329,30 @@ function showFocus() {
   box.hidden = !focus || tab !== "messages";
   if (box.hidden) { focusKey = ""; return; }
   const agent = focus.type === "agent" ? model.agents.get(focus.id) : null;
-  const claims = agent ? model.liveClaims().filter((c) => c.session_id === agent.id) : [];
+  const claims = agent ? model.liveClaims().filter((c) => c.session_id === agent.id && !c.topic) : [];
   const rules = agent ? null : model.topics.get(focus.id);
+  const jobs = model.jobs.filter((job) => (agent ? job.agent : job.topic) === focus.id);
   const members = agent ? [] : [...model.agents.values()].filter((a) => a.topics.includes(focus.id));
   // Rebuild only on change, so links in the card stay clickable under load.
   const key = JSON.stringify([focus, agent && { ...agent, seenAt: ago(agent.seenAt), heartbeat_at: 0 },
-    claims.map((c) => c.resource), members.map((a) => a.id), rules]);
+    claims.map((c) => c.resource), members.map((a) => a.id), rules, jobs.map((j) => [j.id, lasting(j.since), model.agents.get(j.agent)?.state]),
+    rules?.waiting.length && lasting(rules.waitingSince)]);
   if (key === focusKey) return;
   focusKey = key;
   const clear = h("button", { type: "button", className: "plain", onclick: () => select(null) }, "Show all messages");
   const link = (type, id, label) =>
     h("button", { type: "button", className: "plain", onclick: () => select({ type, id }) }, label);
+  const open = (id, title) =>
+    h("button", { type: "button", className: "plain", onclick: () => openMessage(id) }, title || `#${id}`);
+  const jobLine = (job, other) => h("p", { className: "job", dir: "auto" }, h("i", { className: model.agents.has(job.agent) ? stopClass(model.agents.get(job.agent)) : "stop past" }),
+    other === "topic" ? link("topic", job.topic, `#${job.topic}`) : link("agent", job.agent, model.nameOf(job.agent)),
+    open(job.id, job.title), h("span", { className: "soft" }, lasting(job.since)));
   if (agent) {
     box.replaceChildren(
       h("div", { className: "split" }, h("h2", {}, agent.name), clear),
       h("p", { className: "soft" }, `${[agent.provider, agent.model].filter(Boolean).join(", ")}. ${
-        stateOf(agent)[0].toUpperCase()}${stateOf(agent).slice(1)}, seen ${ago(agent.seenAt)}.`),
+        stateName(agent.state)[0].toUpperCase()}${stateName(agent.state).slice(1)}, seen ${ago(agent.seenAt)}.`),
+      ...jobs.map((job) => jobLine(job, "topic")),
       agent.role ? h("p", { dir: "auto" }, agent.role) : "",
       agent.summary ? h("p", { dir: "auto" }, agent.summary) : "",
       agent.branch ? h("p", { className: "soft" }, `Branch ${agent.branch}`) : "",
@@ -339,8 +367,12 @@ function showFocus() {
       rules ? h("p", { className: "soft" }, `Delivered to ${audience(rules.deliver)}. ${
         rules.post === "everyone" ? "Everyone" : `Only ${audience(rules.post)}`} may post${
         rules.max_chars ? `, up to ${rules.max_chars} characters` : ""}.`) : "",
-      rules?.open ? h("p", {}, h("strong", {}, `${plural(rules.open, "request")} waiting for an answer`),
-        rules.progress ? `, ${rules.progress}` : "") : "",
+      ...jobs.map((job) => jobLine(job, "agent")),
+      ...(rules?.waiting ?? []).slice(0, 5).map((request) => h("p", { className: "job", dir: "auto" },
+        h("i", { className: "stop idle" }), "Nobody yet", open(request.id, request.title),
+        h("span", { className: "soft" }, lasting(Date.parse(request.created_at))))),
+      rules?.waiting.length > 5
+        ? h("p", { className: "soft" }, `and ${plural(rules.open - rules.taken - 5, "more request")} waiting`) : "",
       members.length
         ? h("p", { className: "tags" }, ...members.slice(0, 40).map((a) => link("agent", a.id, a.name)),
           members.length > 40 ? `and ${members.length - 40} more` : "")
@@ -430,21 +462,30 @@ function closeMessage() {
 
 // -- map and header --------------------------------------------------------
 
-const map = new TransitMap($("map"), $("map-base"), $("map-traffic"), {
+const map = new TransitMap($("map"), {
+  lines: $("map-lines"), flow: $("map-flow"), marks: $("map-marks"), traffic: $("map-traffic"),
+}, {
   onSelect: select,
   onHover: showTooltip,
 });
+
+const short = (text) => (text.length > 60 ? `${text.slice(0, 59)}…` : text);
 
 function showTooltip(target, node) {
   const tip = $("tooltip");
   tip.hidden = !target;
   if (!target) return;
   const agent = target.type === "agent" && model.agents.get(target.id);
+  const jobs = model.jobs.filter((job) => (agent ? job.agent : job.topic) === target.id);
+  const waiting = agent ? [] : model.topics.get(target.id)?.waiting ?? [];
+  const line = (...parts) => h("div", { dir: "auto" }, parts.filter(Boolean).join(", "));
   tip.replaceChildren(...(agent
-    ? [h("strong", {}, agent.name), `${agent.model || agent.provider}, ${stateOf(agent)}, seen ${ago(agent.seenAt)}`,
+    ? [h("strong", {}, agent.name), `${agent.model || agent.provider}, ${stateName(agent.state)}, seen ${ago(agent.seenAt)}`,
+      ...jobs.slice(0, 4).map((job) => line(`#${job.topic}: ${short(job.title) || `request ${job.id}`}`, lasting(job.since))),
       agent.summary ? h("div", { dir: "auto" }, agent.summary.slice(0, 160)) : ""]
-    : [h("strong", {}, `#${target.id}`), [plural(node.members.length, "subscriber"),
-      model.topics.get(target.id)?.progress].filter(Boolean).join(", ")]));
+    : [h("strong", {}, `#${target.id}`), node.members.length ? plural(node.members.length, "subscriber") : "Nobody here receives it",
+      ...jobs.slice(0, 6).map((job) => line(`${model.nameOf(job.agent)}: ${short(job.title) || `request ${job.id}`}`, lasting(job.since))),
+      waiting.length ? line(`${plural(waiting.length, "request")} waiting`, `the oldest for ${lasting(Date.parse(waiting[0].created_at))}`) : ""]));
   const { offsetWidth: w, offsetHeight: t } = tip, { clientWidth, clientHeight } = $("map");
   const x = Math.min(clientWidth - w - 8, Math.max(8, node.x - w / 2));
   const y = node.y + 20 + t > clientHeight ? node.y - t - 20 : node.y + 20;
@@ -454,11 +495,12 @@ function showTooltip(target, node) {
 function refreshMap() {
   const now = Date.now();
   const shown = [], topics = new Map();
-  let present = 0, blocked = 0;
+  const counts = { working: 0, idle: 0, blocked: 0, limited: 0 };
   for (const agent of model.agents.values()) {
     agent.past = model.isPast(agent, now);
-    if (!agent.past) present += 1;
-    if (!agent.past && agent.status === "blocked") blocked += 1;
+    agent.state = model.stateOf(agent, now);
+    agent.resets = model.resetOf(agent);
+    if (agent.state in counts) counts[agent.state] += 1;
     if (agent.past && !showPast && !(visiting.get(agent.id) > now)) continue;
     shown.push(agent);
     for (const topic of agent.topics) {
@@ -466,12 +508,16 @@ function refreshMap() {
       topics.get(topic).push(agent.id);
     }
   }
-  map.setAgents(shown, topics, model.messages, model.topics);
+  // A request nobody receives is worth seeing, so open requests keep a topic on the map.
+  for (const { name, open } of model.topics.values()) if (open && !topics.has(name)) topics.set(name, []);
+  for (const { topic } of model.jobs) if (!topics.has(topic)) topics.set(topic, []);
+  map.show({ agents: shown, subscriptions: topics, messages: model.messages, rules: model.topics, jobs: model.jobs });
   $("project").textContent = model.project || "agent-bus";
   document.title = model.project ? `${model.project} live` : "agent-bus live";
   $("summary").textContent = model.state === "ready"
-    ? `${plural(present, "agent")} here${blocked ? `, ${blocked} blocked` : ""}${
-      model.openRequests() ? `, ${plural(model.openRequests(), "open request")}` : ""}, ${model.perMinute(now)} in the last minute`
+    ? [...Object.entries(counts).filter(([, count]) => count).map(([state, count]) => `${count} ${stateName(state)}`),
+      model.openRequests() && plural(model.openRequests(), "open request"),
+      `${model.perMinute(now)} in the last minute`].filter(Boolean).join(", ")
     : "";
   $("replay").disabled = !model.messages.length;
   showNotice(shown.length);
@@ -586,11 +632,12 @@ function connect() {
   });
   source.addEventListener("changes", (event) => {
     const changes = JSON.parse(event.data);
-    const added = model.apply(changes);
+    const { added, finished } = model.apply(changes);
     if (changes.agents || changes.removed || changes.claims || changes.topics) refreshMap();
     const shown = mutedKinds.size ? added.filter((m) => !mutedKinds.has(m.kind)) : added;
     bringBack(shown, VISIT_MS);
     map.run(shown);
+    map.finish(finished);
     refreshPanelSoon();
   });
   source.onerror = () => {

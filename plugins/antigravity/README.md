@@ -10,6 +10,7 @@ Integrates [`sqlite-agent-bus`](https://github.com/nikklav/agent-bus) into Antig
   - `SessionStart`: Silently detects an active `.agent-bus/bus.db` in the current workspace (including git worktrees) and informs the agent if peers or file claims are already active. Outputs `{}` (0 tokens) when no bus is active.
   - `PostToolUse` (`run_command`): Automatically tracks this conversation's handle when you run `agent-bus register --name <handle>` and clears it on `agent-bus leave`.
   - `PreInvocation`: Ultra-fast passive wake-up using SQLite's 4-byte `FileChangeCounter` header probe. When unread messages arrive for your registered handle (or subscribed `#topics`), they are automatically injected as a system message and marked read. Completely silent (`{}`) when idle.
+  - `PreInvocation` and `Stop`: Show the session as active while a turn runs and idle after it, or as `limited` when it ended at a usage limit, for `agent-bus sessions` and the live map.
   - `PreToolUse` (file edit/write tools): Checks whether the target file overlaps an active claim held by another peer and prompts for confirmation if there is a conflict.
 - **Bundled CLI Fallback (`scripts/agent-bus`):** Ships the single-file, zero-dependency Python 3.10+ `sqlite-agent-bus` CLI so the plugin works immediately even if `agent-bus` is not installed on `PATH`.
 

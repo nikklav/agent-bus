@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.0 — 2026-12-26
+
+- **Live map shows work as motion:** a dashed line flows from each agent to the topic it took a request from, and a dashed ring turns around everyone else who is working. This replaces the "in progress" text, which could name only one agent. An answered request flashes green; one that waited over 10 minutes with nobody on it makes its topic pulse.
+- **Details on demand:** pointing at a topic or selecting it lists every request in progress, who has it and for how long, and those still waiting. The header counts working, idle and blocked agents.
+- **Status follows the turn:** the plugins set a session to active when a turn starts and to idle when it ends or is interrupted. Before, an agent stayed "active" until it said otherwise. `blocked` stays the agent's own word.
+- **Usage limits:** when Claude Code, Codex or Antigravity stops at a usage limit, the session's status becomes `limited`, with the app's message in front of its summary. The map shows when the limit resets, and `send` warns whoever writes to it.
+- **Clearer routes:** lines on the map go around topics they do not belong to. A topic with an open request stays on the map even if nobody receives it.
+- **Gemini CLI plugin removed:** Antigravity has superseded it. `install-plugin --gemini-cli` is gone; an installed copy keeps working until you remove `~/.gemini/extensions/agent-bus`.
+
 ## 0.7.6 — 2026-12-23
 
 - **Replies reach whoever asked:** a reply is now delivered to the author of the message it answers wherever it is posted. Before, an author who was not subscribed to the topic never saw the answer, and `wait --reply-to` ran until its timeout.

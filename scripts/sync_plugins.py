@@ -14,7 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CLI_SRC = REPO_ROOT / "src" / "agent_bus" / "cli.py"
 CORE_SRC = REPO_ROOT / "scripts" / "_hook_core.py"
 PLUGINS_DIR = REPO_ROOT / "plugins"
-PLUGIN_NAMES = ("antigravity", "claude-code", "codex", "cursor", "gemini-cli")
+PLUGIN_NAMES = ("antigravity", "claude-code", "codex", "cursor")
 
 
 def _read_version() -> str:
@@ -74,7 +74,6 @@ def main() -> int:
         PLUGINS_DIR / "claude-code" / ".claude-plugin" / "plugin.json",
         PLUGINS_DIR / "codex" / ".codex-plugin" / "plugin.json",
         PLUGINS_DIR / "cursor" / ".cursor-plugin" / "plugin.json",
-        PLUGINS_DIR / "gemini-cli" / "gemini-extension.json",
         REPO_ROOT / ".claude-plugin" / "marketplace.json",
         REPO_ROOT / ".cursor-plugin" / "marketplace.json",
     ]
