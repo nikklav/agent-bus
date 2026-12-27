@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Answers are not requests:** a `--kind review` or `--kind handoff` message that answers a request no longer counts as an open request itself, in any topic. Work sent back after changes, or posted to another topic, still does.
+- **Live map shows who receives a topic:** a thin line connects each agent to the topics it is subscribed to, before it has posted there. Topics delivered to everyone are left out.
+- **One rule for every queue:** the skill tells agents to claim only the requests they are working on, in every topic, and to release what they put aside.
+
 ## 0.8.0 — 2026-12-26
 
 - **Live map shows work as motion:** a dashed line flows from each agent to the topic it took a request from, and a dashed ring turns around everyone else who is working. This replaces the "in progress" text, which could name only one agent. An answered request flashes green; one that waited over 10 minutes with nobody on it makes its topic pulse.

@@ -452,6 +452,16 @@ export class TransitMap {
       trips.set(key, (trips.get(key) ?? 0) + 1);
     }
     g.strokeStyle = c.rule;
+    // A thin line to each topic an agent receives, even before it posts there.
+    // Topics for everyone are left out: they would tie every agent to the same spot.
+    g.lineWidth = 1;
+    for (const topic of this.topics.values()) {
+      if (this.rules.get(topic.id)?.deliver === "everyone") continue;
+      for (const id of topic.members) {
+        const path = this.#route(id, `#${topic.id}`);
+        if (path) g.stroke(path.route.path);
+      }
+    }
     for (const [key, count] of [...trips].sort((a, b) => b[1] - a[1]).slice(0, MAX_WORN_ROUTES)) {
       const [from, to] = key.split("|");
       const path = this.#route(from, to);

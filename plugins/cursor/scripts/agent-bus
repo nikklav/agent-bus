@@ -103,7 +103,7 @@ What everyone receives costs every agent tokens. Before posting to such a topic,
 
 **Waiting for something:** run `agent-bus wait --as <me> --reply-to <id> --timeout 7200` (or `--topic <ch>`) as a background command. An idle session is not woken by the bus; a background command that ends wakes it in most apps.
 
-**Requests** (`--kind request` to a topic) stay open until someone replies with `--reply-to`; `agent-bus topic <ch> --open` lists them. Before you work on one, claim it: `agent-bus claim --as <me> --ttl 7200 request:<id>`. Others then see it is in progress, nobody starts it twice, and your answer releases it. Answer once with `--kind reply`, when the outcome is known.
+**Requests** (`--kind request` to a topic) stay open until someone replies with `--reply-to`; `agent-bus topic <ch> --open` lists them. Before you work on one, claim it: `agent-bus claim --as <me> --ttl 7200 request:<id>`. Others then see it is in progress, nobody starts it twice, and your answer releases it. Claim only what you are working on (for a batch, every request in it) and `release` what you put aside. Answer once with `--kind reply`, when the outcome is known; send interim news as a note without `--reply-to`, which would close the request. This holds for every queue: reviews, merges, deploys, tasks.
 
 **A new topic:** create one when several agents will keep exchanging messages about the same area and no listed topic covers it. Run `agent-bus topics` first; a topic that roughly fits is better than a second one. One question or one finished task is not a topic. Name the area, not the task (`#maps`, not `#fix-popup-3`):
 `agent-bus topics set <area> --as <me> --purpose "<what belongs here>"`, then `subscribe` and tell the peers it concerns. Only its subscribers receive it. `topics rm <area>` when the work is over.
@@ -2479,9 +2479,11 @@ class AgentBus:
                         pass
 
             resolved_thread = thread_id.strip() if thread_id else ""
+            acked_at = None
             if reply_to is not None:
                 parent = conn.execute(
-                    "SELECT id, thread_id, topic, from_session, to_session FROM messages WHERE id = ?",
+                    "SELECT thread_id, topic, from_session, to_session, kind, acked_at, reply_to "
+                    "FROM messages WHERE id = ?",
                     (reply_to,),
                 ).fetchone()
                 if parent is None:
@@ -2491,6 +2493,20 @@ class AgentBus:
                 if parent["from_session"] != sender["id"] and (
                     parent["to_session"] is None or parent["to_session"] == sender["id"]
                 ):
+                    # An answer where the request was posted, or to its author, asks for
+                    # nothing itself. It is stored as closed, so a closed reply was an
+                    # answer, and work sent back after one asks again and stays open.
+                    parent_asks = parent["kind"] == "request" or (
+                        parent["kind"] in OPEN_KINDS
+                        and (parent["reply_to"] is None or parent["acked_at"] is None)
+                    )
+                    same_place = (
+                        topic_val == parent["topic"]
+                        if topic_val
+                        else target_id == parent["from_session"]
+                    )
+                    if kind in ("review", "handoff") and parent_asks and same_place:
+                        acked_at = now
                     self._close_message(conn, reply_to, now)
             if not resolved_thread:
                 resolved_thread = f"t-{_token_hex(4)}"
@@ -2499,8 +2515,8 @@ class AgentBus:
                 """
                 INSERT INTO messages (
                     thread_id, topic, reply_to, from_session, to_session,
-                    kind, subject, body, refs_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    kind, subject, body, refs_json, created_at, acked_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     resolved_thread,
@@ -2513,6 +2529,7 @@ class AgentBus:
                     body,
                     refs_json,
                     now,
+                    acked_at,
                 ),
             )
             msg_id = cur.lastrowid
@@ -2531,7 +2548,7 @@ class AgentBus:
                 "subject": subject.strip(),
                 "body": body,
                 "created_at": now,
-                "acked_at": None,
+                "acked_at": acked_at,
                 "from_name": sender["name"],
                 "from_provider": sender["provider"],
                 "to_name": target_name,

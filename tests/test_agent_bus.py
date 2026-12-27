@@ -1269,6 +1269,35 @@ def test_requests_stay_open_until_answered_and_warn_without_a_receiver(bus):
     assert queue() == [second["id"]]
 
 
+@pytest.mark.parametrize("answer", ["review", "handoff"])
+@pytest.mark.parametrize("ask_kind", ["request", "review", "handoff"])
+def test_an_answer_is_not_open_but_a_second_look_is(bus, ask_kind, answer):
+    for name in ("dev", "rev"):
+        bus.register(name=name, provider="codex", topics=["reviews", "tasks"])
+
+    def post(sender, kind, reply_to=None, topic="reviews"):
+        return bus.send(
+            from_ref=sender, to_ref=f"#{topic}", kind=kind, reply_to=reply_to, body="x"
+        )["id"]
+
+    def queue():
+        return [m["id"] for m in bus.get_topic("reviews", open_only=True)]
+
+    ask = post("dev", ask_kind)
+    assert queue() == [ask]
+    changes_needed = post("rev", answer, ask)
+    assert queue() == []
+    again = post("dev", "review", changes_needed)
+    assert queue() == [again]
+    post("rev", answer, again)
+    assert queue() == []
+
+    # Work finished for a task elsewhere is a new request in this queue.
+    task = post("rev", "request", topic="tasks")
+    finished = post("dev", answer, task)
+    assert queue() == [finished]
+
+
 @pytest.mark.parametrize("answer", ["reply", "ack"])
 def test_claimed_request_is_in_progress_for_one_agent_until_answered(bus, answer):
     for name in ("dev", "ops", "ops-2"):
