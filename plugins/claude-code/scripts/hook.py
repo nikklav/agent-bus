@@ -19,12 +19,7 @@ def _emit(obj: dict) -> int:
     return 0
 
 
-def _state_path(payload: dict) -> str | None:
-    return core.state_path_for(
-        payload.get("session_id"),
-        namespace="claude-code",
-        env_dirs=("CLAUDE_PLUGIN_DATA",),
-    )
+_STATE = {"namespace": "claude-code", "env_dirs": ("CLAUDE_PLUGIN_DATA",)}
 
 
 def _tool_failed(payload: dict) -> bool:
@@ -44,13 +39,15 @@ _BUSY_TASKS = {"subagent", "teammate", "workflow"}
 _LIMIT_ERRORS = {"rate_limit", "billing_error"}
 
 
-def _record_turn(payload: dict, status: str, reason: str = "") -> None:
+def _record_turn(
+    payload: dict, st_path: str | None, status: str, reason: str = ""
+) -> None:
     try:
         core.record_turn(
             status,
             reason=reason,
             cwd=payload.get("cwd") or os.getcwd(),
-            st_path=_state_path(payload),
+            st_path=st_path,
             cli_path=os.path.join(
                 os.path.dirname(os.path.abspath(__file__)), "agent-bus"
             ),
@@ -68,6 +65,7 @@ def main() -> int:
         event = str(payload.get("hook_event_name") or "")
         cwd = payload.get("cwd") or os.getcwd()
         cli_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent-bus")
+        st_path, borrowed = core.acting_state_path(payload, **_STATE)
 
         if event == "SessionStart":
             text = core.session_start_summary(
@@ -89,22 +87,24 @@ def main() -> int:
 
         if event == "StopFailure" and payload.get("error") in _LIMIT_ERRORS:
             text = payload.get("last_assistant_message") or payload.get("error_details")
-            _record_turn(payload, "limited", core.limit_reason(text, known=True))
+            _record_turn(
+                payload, st_path, "limited", core.limit_reason(text, known=True)
+            )
             return 0
 
-        if event in ("Stop", "StopFailure", "Interrupt", "SessionEnd"):
+        if event in ("Stop", "SubagentStop", "StopFailure", "Interrupt", "SessionEnd"):
             tasks = payload.get("background_tasks") if event == "Stop" else None
             busy = any(t.get("type") in _BUSY_TASKS for t in tasks or ())
-            if not busy and not payload.get("agent_id"):
-                _record_turn(payload, "idle")
+            if not busy and not borrowed:
+                _record_turn(payload, st_path, "idle")
             return 0
 
         if event == "UserPromptSubmit":
-            _record_turn(payload, "active")
+            _record_turn(payload, st_path, "active")
             text = core.check_unread_text(
                 cwd=cwd,
                 workspace_paths=None,
-                st_path=_state_path(payload),
+                st_path=st_path,
                 cli_path=cli_path,
             )
             if text:
@@ -127,7 +127,7 @@ def main() -> int:
                 targets,
                 cwd=cwd,
                 workspace_paths=None,
-                st_path=_state_path(payload),
+                st_path=st_path,
                 cli_path=cli_path,
             )
             if conflicts:
@@ -153,29 +153,31 @@ def main() -> int:
                     cmd,
                     cwd=cwd,
                     workspace_paths=None,
-                    st_path=_state_path(payload),
+                    st_path=core.own_state_path(payload, **_STATE),
+                    hints=not payload.get("agent_id"),
                 )
-            # Subagents share the session's handle: a message handed to one is lost
-            # to the session, so only the session itself receives mid-turn.
-            if payload.get("agent_id"):
+                st_path, borrowed = core.acting_state_path(payload, **_STATE)
+            if borrowed:
                 return 0
-            _record_turn(payload, "active")
-            core.record_model(
-                payload.get("model"),
-                effort=payload.get("effort") or payload.get("reasoning_effort"),
-                fallback_effort=(
-                    os.environ.get("CLAUDE_CODE_EFFORT_LEVEL")
-                    or os.environ.get("CLAUDE_EFFORT")
-                ),
-                transcript_path=payload.get("transcript_path"),
-                cwd=cwd,
-                st_path=_state_path(payload),
-                cli_path=cli_path,
-            )
+            _record_turn(payload, st_path, "active")
+            # The payload's transcript and effort are the session's, not a subagent's.
+            if not payload.get("agent_id"):
+                core.record_model(
+                    payload.get("model"),
+                    effort=payload.get("effort") or payload.get("reasoning_effort"),
+                    fallback_effort=(
+                        os.environ.get("CLAUDE_CODE_EFFORT_LEVEL")
+                        or os.environ.get("CLAUDE_EFFORT")
+                    ),
+                    transcript_path=payload.get("transcript_path"),
+                    cwd=cwd,
+                    st_path=st_path,
+                    cli_path=cli_path,
+                )
             text = core.check_unread_text(
                 cwd=cwd,
                 workspace_paths=None,
-                st_path=_state_path(payload),
+                st_path=st_path,
                 cli_path=cli_path,
             )
             if text:

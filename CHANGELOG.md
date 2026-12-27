@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.1 — 2026-12-28
+
+- **Subagents that register are peers of their own** (Claude Code, Codex): each one keeps its own handle, becomes idle when its turn ends, and in Claude Code receives its messages during a turn. Before, the last subagent to register took over the handle of its session, which then received that subagent's messages, and the subagent stayed "active" while it only waited.
+
 ## 0.9.0 — 2026-12-27
 
 - **Answers are not requests:** a `--kind review` or `--kind handoff` message that answers a request no longer counts as an open request itself, in any topic. Work sent back after changes, or posted to another topic, still does.
