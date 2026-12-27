@@ -19,12 +19,7 @@ def _emit(obj: dict) -> int:
     return 0
 
 
-def _state_path(payload: dict) -> str | None:
-    return core.state_path_for(
-        payload.get("session_id"),
-        namespace="codex",
-        env_dirs=("PLUGIN_DATA", "CODEX_PLUGIN_DATA"),
-    )
+_STATE = {"namespace": "codex", "env_dirs": ("PLUGIN_DATA", "CODEX_PLUGIN_DATA")}
 
 
 def _tool_failed(payload: dict) -> bool:
@@ -38,13 +33,15 @@ def _tool_failed(payload: dict) -> bool:
     return False
 
 
-def _record_turn(payload: dict, status: str, reason: str = "") -> None:
+def _record_turn(
+    payload: dict, st_path: str | None, status: str, reason: str = ""
+) -> None:
     try:
         core.record_turn(
             status,
             reason=reason,
             cwd=payload.get("cwd") or os.getcwd(),
-            st_path=_state_path(payload),
+            st_path=st_path,
             cli_path=os.path.join(
                 os.path.dirname(os.path.abspath(__file__)), "agent-bus"
             ),
@@ -62,6 +59,7 @@ def main() -> int:
         event = str(payload.get("hook_event_name") or "")
         cwd = payload.get("cwd") or os.getcwd()
         cli_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent-bus")
+        st_path, borrowed = core.acting_state_path(payload, **_STATE)
 
         if event == "SessionStart":
             text = core.session_start_summary(
@@ -82,24 +80,24 @@ def main() -> int:
             return 0
 
         if event == "PostModelRequest":
-            failed = payload.get("status") == "failed" and not payload.get("agent_id")
+            failed = payload.get("status") == "failed" and not borrowed
             reason = core.limit_reason(payload.get("error")) if failed else ""
             if reason:
-                _record_turn(payload, "limited", reason)
+                _record_turn(payload, st_path, "limited", reason)
             return 0
 
         if event in ("Stop", "Interrupt", "SessionEnd"):
-            if not payload.get("agent_id"):
-                _record_turn(payload, "idle")
+            if not borrowed:
+                _record_turn(payload, st_path, "idle")
             return 0
 
         if event == "UserPromptSubmit":
-            if not payload.get("agent_id"):
-                _record_turn(payload, "active")
+            if not borrowed:
+                _record_turn(payload, st_path, "active")
             text = core.check_unread_text(
                 cwd=cwd,
                 workspace_paths=None,
-                st_path=_state_path(payload),
+                st_path=st_path,
                 cli_path=cli_path,
             )
             if text:
@@ -122,7 +120,7 @@ def main() -> int:
                 targets,
                 cwd=cwd,
                 workspace_paths=None,
-                st_path=_state_path(payload),
+                st_path=st_path,
                 cli_path=cli_path,
             )
             if conflicts:
@@ -151,16 +149,20 @@ def main() -> int:
                     cmd,
                     cwd=cwd,
                     workspace_paths=None,
-                    st_path=_state_path(payload),
+                    st_path=core.own_state_path(payload, **_STATE),
+                    hints=not payload.get("agent_id"),
                 )
+                st_path, borrowed = core.acting_state_path(payload, **_STATE)
+            if not borrowed:
+                _record_turn(payload, st_path, "active")
+            # The payload's transcript is the session's, not a subagent's.
             if not payload.get("agent_id"):
-                _record_turn(payload, "active")
                 core.record_model(
                     payload.get("model"),
                     effort=payload.get("effort") or payload.get("reasoning_effort"),
                     transcript_path=payload.get("transcript_path"),
                     cwd=cwd,
-                    st_path=_state_path(payload),
+                    st_path=st_path,
                     cli_path=cli_path,
                 )
             return 0

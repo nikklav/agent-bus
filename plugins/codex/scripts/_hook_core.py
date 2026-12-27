@@ -308,6 +308,32 @@ def state_path_for(
     return None
 
 
+def own_state_path(
+    payload: dict, *, namespace: str, env_dirs: tuple[str, ...]
+) -> str | None:
+    """Return the state file of whoever the hook fired in; each subagent has its own."""
+    session_id, agent_id = payload.get("session_id"), payload.get("agent_id")
+    if session_id and agent_id:
+        session_id = f"{session_id}/{agent_id}"
+    return state_path_for(session_id, namespace=namespace, env_dirs=env_dirs)
+
+
+def acting_state_path(
+    payload: dict, *, namespace: str, env_dirs: tuple[str, ...]
+) -> tuple[str | None, bool]:
+    """Return the state file that holds the handle in use, and whether it is borrowed.
+
+    A subagent that registered on the bus is a peer of its own. Any other subagent
+    borrows its session's handle: its turns are not the session's, and a message
+    handed to it would be lost to the session.
+    """
+    path = own_state_path(payload, namespace=namespace, env_dirs=env_dirs)
+    if not payload.get("agent_id") or load_state(path).get("sessions"):
+        return path, False
+    session = {"session_id": payload.get("session_id")}
+    return own_state_path(session, namespace=namespace, env_dirs=env_dirs), True
+
+
 def load_state(path: str | None) -> dict:
     if not path or not os.path.isfile(path) or os.path.islink(path):
         return {}
@@ -682,8 +708,12 @@ def record_post_tool_actions(
     cwd: str | None,
     workspace_paths: list[str] | None,
     st_path: str | None,
+    hints: bool = True,
 ) -> None:
-    """Update per-session handle state from a succeeded shell command."""
+    """Update per-session handle state from a succeeded shell command.
+
+    ``hints`` also takes the handle from ``--as`` when none is known.
+    """
     if not cmd or ("agent-bus" not in cmd and "agent_bus" not in cmd):
         return
     base, _, _ = resolve_paths(cwd, workspace_paths)
@@ -720,7 +750,7 @@ def record_post_tool_actions(
             if cur_handle and (not handle or cur_handle == handle):
                 sessions.pop(bus_dir, None)
                 changed = True
-        elif action == "hint" and handle and bus_dir not in sessions:
+        elif action == "hint" and hints and handle and bus_dir not in sessions:
             sessions[bus_dir] = {"handle": handle}
             changed = True
 

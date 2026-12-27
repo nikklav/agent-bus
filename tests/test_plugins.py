@@ -95,6 +95,7 @@ def test_manifests_and_marketplaces_are_valid() -> None:
         "PreToolUse",
         "PostToolUse",
         "Stop",
+        "SubagentStop",
         "StopFailure",
         "Interrupt",
         "SessionEnd",
@@ -1325,6 +1326,54 @@ def test_usage_limit_shows_until_the_next_turn(
     assert "resets 3pm" in sent["target_warning"]
     me = fire({"hook_event_name": start, "hookEventName": start})
     assert (me["status"], me["summary"]) == ("active", "Parser")
+
+
+@pytest.mark.parametrize(
+    ("client", "end"), [("claude-code", "SubagentStop"), ("codex", "Stop")]
+)
+def test_a_registered_subagent_is_a_peer_of_its_own(
+    tmp_path: Path, client: str, end: str
+) -> None:
+    (tmp_path / ".git").mkdir()
+    bus = AgentBus(str(tmp_path / ".agent-bus"))
+    data = str(tmp_path)
+    env = {"CLAUDE_PLUGIN_DATA": data, "PLUGIN_DATA": data, "HOME": data}
+    hook = PLUGINS_DIR / client / "scripts" / "hook.py"
+
+    def fire(event: str, agent: str | None = None, command: str = "") -> str:
+        payload = {
+            **{"session_id": "s1", "cwd": data, "hook_event_name": event},
+            **({"agent_id": agent} if agent else {}),
+            **{"tool_name": "Bash", "tool_input": {"command": command}},
+        }
+        return _run_hook(hook, payload, cwd=tmp_path, env_extra=env).stdout
+
+    def status() -> dict[str, str]:
+        return {s["name"]: s["status"] for s in bus.list_sessions()}
+
+    for name, agent in (("me", None), ("helper", "a1")):
+        bus.register(name=name, provider=client)
+        fire("PostToolUse", agent, f"agent-bus register --name {name}")
+    bus.register(name="peer", provider="cursor")
+    fire(end, "a1")
+    assert status() == {"me": "active", "helper": "idle", "peer": "active"}
+    fire("PostToolUse", "a1", "ls")
+    assert status()["helper"] == "active"
+
+    # One that never registered only borrows the handle, also when it writes as "me".
+    fire("PostToolUse", "a2", "agent-bus sync --as me")
+    fire(end, "a2")
+    assert status()["me"] == "active"
+
+    fire("Stop")
+    assert status() == {"me": "idle", "helper": "active", "peer": "active"}
+    for name in ("me", "helper"):
+        bus.send(from_ref="peer", to_ref=name, body=f"for {name}")
+    heard = [fire("PostToolUse", agent, "ls") for agent in ("a2", "a1")]
+    heard.append(fire("UserPromptSubmit"))
+    assert heard[0] == "" and "for me" not in heard[1] and "for me" in heard[2]
+    if client == "claude-code":
+        assert "for helper" in heard[1]
 
 
 def test_claude_stays_active_while_its_subagents_run(tmp_path: Path) -> None:
