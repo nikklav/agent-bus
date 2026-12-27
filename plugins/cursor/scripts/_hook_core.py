@@ -931,9 +931,11 @@ def record_turn(
 
 _ROLE_RULES = {
     "coordinator": "Ask it when no topic fits and you do not know whose work it is.",
-    "reviewer": "Get its approval before you call work done.",
-    "integrator": "Hand it finished branches; do not merge, push to the main "
-    "branch, or release yourself.",
+    "reviewer": "Request a review of a feature's plan, and of the finished work "
+    "before you call it done.",
+    "integrator": "Request the merge of approved work; do not merge, push to the "
+    "main branch, or release yourself.",
+    "deployer": "Request deploys; do not deploy yourself.",
 }
 
 

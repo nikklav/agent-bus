@@ -1269,6 +1269,39 @@ def test_requests_stay_open_until_answered_and_warn_without_a_receiver(bus):
     assert queue() == [second["id"]]
 
 
+def test_single_roles_have_one_holder_and_pass_on_with_their_queue(bus):
+    bus.register(name="ops", provider="codex", role="deployer")
+    bus.topics_init(session_ref="ops")
+    for name in ("rev", "rev-2"):
+        bus.register(name=name, provider="codex", role="reviewer")
+    bus.register(name="dev", provider="codex")
+    ask = bus.send(
+        from_ref="dev", to_ref="#deploy-requests", kind="request", body="ship it"
+    )["id"]
+    bus.claim_many(session_ref="ops", resources=[f"request:{ask}", "src/a.py"])
+
+    with pytest.raises(PermissionError, match="ops is the deployer"):
+        bus.register(name="ops-2", provider="codex", role="Deployer")
+    assert "ops-2" not in [s["name"] for s in bus.list_sessions()]
+    bus.register(name="ops", provider="codex", role="deployer")
+
+    bus.set_turn(session_ref="ops", status="limited", reason="usage limit")
+    bus.register(name="ops-2", provider="codex", role="deployer")
+    assert {s["name"]: s["role"] for s in bus.list_sessions()}["ops"] == ""
+    assert [c["resource"] for c in bus.list_claims()] == ["src/a.py"]
+    bus.send(from_ref="dev", to_ref="#deploy-requests", kind="request", body="again")
+    heard = [m["body"] for m in bus.inbox(session_ref="ops", unread_only=True)]
+    assert "again" not in heard and "ops-2 is the deployer now" in heard[-1]
+
+    # A former holder cannot take the role back from a working successor.
+    with pytest.raises(PermissionError, match="ops-2 is the deployer"):
+        bus.register(name="ops", provider="codex", role="deployer")
+    bus.leave(session_ref="ops-2")
+    bus.register(name="ops", provider="codex", role="deployer")
+    with pytest.raises(PermissionError, match="ops is the deployer"):
+        bus.update_status(session_ref="ops-2", status="active")
+
+
 @pytest.mark.parametrize("answer", ["review", "handoff"])
 @pytest.mark.parametrize("ask_kind", ["request", "review", "handoff"])
 def test_an_answer_is_not_open_but_a_second_look_is(bus, ask_kind, answer):

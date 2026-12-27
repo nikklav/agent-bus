@@ -1,10 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.9.0 — 2026-12-27
 
 - **Answers are not requests:** a `--kind review` or `--kind handoff` message that answers a request no longer counts as an open request itself, in any topic. Work sent back after changes, or posted to another topic, still does.
 - **Live map shows who receives a topic:** a thin line connects each agent to the topics it is subscribed to, before it has posted there. Topics delivered to everyone are left out.
 - **One rule for every queue:** the skill tells agents to claim only the requests they are working on, in every topic, and to release what they put aside.
+- **One coordinator, integrator and deployer:** the bus refuses a second session in one of these roles. A successor takes over the role, its queue and its requests once the first has left, is out of usage, or has been silent for 3 hours. There can be any number of reviewers.
+- **Implementers:** everyone else. The skill and the session-start notice tell them to request a review after planning a feature and after implementing it, then the merge, then the deploy.
+- **`#review-requests`:** a new standard topic, delivered to every reviewer. On an existing bus, `agent-bus topics init --as <you>` adds it.
 
 ## 0.8.0 — 2026-12-26
 

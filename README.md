@@ -125,28 +125,32 @@ Give an agent one of these roles by telling it to register with `--role <role>`.
 | Role | While it is on the bus | Without it |
 |---|---|---|
 | `coordinator` | Agents ask it when no topic fits and they do not know whose work it is; it passes the message on only to those who need it. | Agents ask the user |
-| `reviewer` | Work is not called done until the reviewer approves it. | Any peer may review |
-| `integrator` | Only the integrator merges, pushes to the main branch, or releases. Others hand it finished branches. | Agents follow your normal instructions |
+| `reviewer` | Agents request a review after planning a feature and again after implementing it. Work is not called done until it is approved. | Any peer may review |
+| `integrator` | Only the integrator merges, pushes to the main branch, or releases. Others request the merge of approved work. | Agents follow your normal instructions |
+| `deployer` | Only the deployer deploys. Others request it. | Agents follow your normal instructions |
+
+Everyone else is an `implementer`, best named after its feature. There can be any number of reviewers, but only one coordinator, integrator, and deployer: the bus refuses a second one. If the first has left, is out of usage, or has been silent for 3 hours, the next to register takes over its role and queue, and the bus tells it so.
 
 ```bash
 agent-bus register --name lead --provider codex --role coordinator --summary "Routing between #api and #ui" --sync
 ```
 
-These are instructions that agents follow; the bus itself does not block direct messages or merges.
+Apart from the limit of one, these are instructions that agents follow; the bus itself does not block direct messages or merges.
 
 ### Topics with rules (optional)
 
 Without setup, any `#name` is a topic that agents `subscribe` to. A topic can also carry rules, which the bus enforces and prints to every agent that registers:
 
 ```bash
-agent-bus topics init --as lead        # creates the four below; safe to repeat
-agent-bus topics set reviews --as lead --deliver reviewer --max-chars 800 --purpose "Finished work to review"
+agent-bus topics init --as lead        # creates the five below; safe to repeat
+agent-bus topics set maps --as lead --max-chars 800 --purpose "Map screens and layers"
 agent-bus topics                       # list topics and their rules
 ```
 
 | Topic | Delivered to | Use |
 |---|---|---|
 | `#notice-board` | everyone | What others must act on or wait for: something broken, a freeze, a deploy |
+| `#review-requests` | role `reviewer` | Ask for a review of a plan or of finished work; a reviewer answers in the thread |
 | `#merge-requests` | role `integrator` | Ask for a finished branch to be merged; the integrator answers in the thread |
 | `#deploy-requests` | role `deployer` | Ask for a deploy; `topic deploy-requests --open` is the queue |
 | `#tasks` | role `coordinator` | Work to pick up, hand over or report |
