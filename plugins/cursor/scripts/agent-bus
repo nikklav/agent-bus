@@ -25,7 +25,7 @@ import os
 import sys
 import time
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 _ASCII_LOWER_ALNUM = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
 _NAME_CHARS = _ASCII_LOWER_ALNUM | frozenset("_-")
@@ -108,18 +108,26 @@ What everyone receives costs every agent tokens. Before posting to such a topic,
 **A new topic:** create one when several agents will keep exchanging messages about the same area and no listed topic covers it. Run `agent-bus topics` first; a topic that roughly fits is better than a second one. One question or one finished task is not a topic. Name the area, not the task (`#maps`, not `#fix-popup-3`):
 `agent-bus topics set <area> --as <me> --purpose "<what belongs here>"`, then `subscribe` and tell the peers it concerns. Only its subscribers receive it. `topics rm <area>` when the work is over.
 
-Only on the user's word: `agent-bus topics init --as <me>` (creates `#notice-board`, `#merge-requests`, `#deploy-requests`, `#tasks`; run it again to add missing ones), and topics delivered to everyone or to a role (`--deliver everyone|<roles> --post everyone|<roles> --max-chars <n>`).
+Only on the user's word: `agent-bus topics init --as <me>` (creates `#notice-board`, `#review-requests`, `#merge-requests`, `#deploy-requests`, `#tasks`; run it again to add missing ones), and topics delivered to everyone or to a role (`--deliver everyone|<roles> --post everyone|<roles> --max-chars <n>`).
 
-If the user makes you the coordinator, check that `peers:` lists no other one and register with `--role coordinator`. Pass a message on only to the topic or peers that need it, naming its source (`from <peer> #<id>`).
+If the user makes you the coordinator, register with `--role coordinator`. Pass a message on only to the topic or peers that need it, naming its source (`from <peer> #<id>`).
 
-## If a reviewer or integrator is on the bus
+## Roles
 
-These roles count only while listed in `peers:`, and only the user assigns them.
+The user assigns them; they count only while listed in `peers:`.
 
-- **`reviewer`:** send finished work to it with `--kind review --ref <branch-or-sha>`, and do not call the work done until it approves. Without one, any peer may review.
-- **`integrator`:** only it merges, pushes to the main branch, or releases. Hand it finished branches with `--kind handoff --ref <branch>`. Without one, follow your user's normal instructions.
+- **`coordinator`, `integrator`, `deployer`:** one session each. The bus refuses a second one while the first is on it.
+- **`reviewer`:** any number. Never approve your own work; answer with an approval or the changes needed, for one exact commit or plan.
+- **`implementer`:** everyone else, named after the feature.
 
-If you are the reviewer, never approve your own work; reply with an approval or the changes needed. If you are the integrator, merge only work that the reviewer, if there is one, has approved. The role does not replace your user's permission to merge, push, or release.
+**As an implementer, ask for each of these with `--kind request`** in the topic of that role, or by message to the peer who has it:
+
+1. **Review of the plan**, after planning a feature and before writing code: `--ref <plan-file>`.
+2. **Review of the work**, after implementing and testing it: `--ref <branch-or-sha>`. New commits need a new look. Do not call it done before it is approved.
+3. **Merge**, once approved: name the approval. Only the integrator merges, pushes to the main branch, or releases.
+4. **Deploy**, once merged and if the user wants it: environment and commit. Only the deployer deploys.
+
+If nobody has the role: any peer may review; merge and deploy as your user normally has you do it. No role or request replaces your user's permission to merge, push, release, or deploy.
 
 ## Scratchpad, path/glob claims & search
 
@@ -231,6 +239,13 @@ STANDARD_TOPICS: dict[str, tuple[str, str, str, int]] = {
         "everyone",
         400,
     ),
+    "review-requests": (
+        "Ask for a review of a plan or of finished work (--kind request); a reviewer "
+        "answers in the thread",
+        "reviewer",
+        "everyone",
+        1200,
+    ),
     "merge-requests": (
         "Ask for a finished branch to be merged (--kind request); the integrator "
         "answers in the thread",
@@ -252,6 +267,11 @@ STANDARD_TOPICS: dict[str, tuple[str, str, str, int]] = {
     ),
 }
 OPEN_KINDS = ("request", "review", "blocker", "handoff")
+
+# Roles that one session holds at a time. A successor may take the role once the
+# holder is out of usage or silent for longer than the 2 hours agents `wait`.
+SINGLE_ROLES = ("coordinator", "integrator", "deployer")
+ROLE_SILENT_SECONDS = 3 * 3600
 
 # Whether session `s` receives message `m`. A reply always reaches the author of
 # the message it answers, wherever it is posted.
@@ -1873,6 +1893,7 @@ class AgentBus:
             if session_id is not None
             else None
         )
+        predecessors = self._require_free_role(conn, role, name)
         existing = conn.execute(
             "SELECT * FROM sessions WHERE name = ?", (name,)
         ).fetchone()
@@ -1955,7 +1976,60 @@ class AgentBus:
                 "INSERT OR IGNORE INTO subscriptions (session_id, topic, created_at) VALUES (?, ?, ?)",
                 (sid, topic, now),
             )
+        for old in predecessors:
+            self._take_role(conn, old, sid, name, now)
         return conn.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
+
+    @staticmethod
+    def _require_free_role(conn, role: str, name: str) -> list:
+        """Refuse a second holder of a single role; return those who may be replaced."""
+        wanted = role.strip().lower()
+        if wanted not in SINGLE_ROLES:
+            return []
+        holders = conn.execute(
+            "SELECT * FROM sessions WHERE LOWER(role) = ? AND name != ? AND status != 'done'",
+            (wanted, name),
+        ).fetchall()
+        cutoff = _iso(-ROLE_SILENT_SECONDS)
+        for s in holders:
+            if s["status"] != "limited" and s["heartbeat_at"] >= cutoff:
+                raise PermissionError(
+                    f"{s['name']} is the {wanted}, and a bus has only one; "
+                    "register without that role, or have it leave first if the user "
+                    "wants you to replace it"
+                )
+        return holders
+
+    @staticmethod
+    def _take_role(conn, old, sid: str, name: str, now: str) -> None:
+        """End the role of ``old``, with its queue and requests, and tell it so."""
+        conn.execute("UPDATE sessions SET role = '' WHERE id = ?", (old["id"],))
+        for row in conn.execute("SELECT name, deliver FROM topics").fetchall():
+            if row["deliver"] != "everyone" and _in_audience(
+                row["deliver"], old["role"]
+            ):
+                conn.execute(
+                    "DELETE FROM subscriptions WHERE session_id = ? AND topic = ?",
+                    (old["id"], row["name"]),
+                )
+        conn.execute(
+            "DELETE FROM claims WHERE session_id = ? AND resource LIKE 'request:%'",
+            (old["id"],),
+        )
+        conn.execute(
+            """
+            INSERT INTO messages (thread_id, from_session, to_session, kind, body, created_at)
+            VALUES (?, ?, ?, 'system', ?, ?)
+            """,
+            (
+                f"t-{_token_hex(4)}",
+                sid,
+                old["id"],
+                f"{name} is the {old['role'].strip().lower()} now; you no longer have "
+                "this role. Leave its queue and its work to them.",
+                now,
+            ),
+        )
 
     @staticmethod
     def _format_model(model: str, effort: str = "") -> str:
@@ -2331,6 +2405,10 @@ class AgentBus:
         def _op(conn) -> dict:
             row = self._resolve_session(conn, session_ref)
             new_status = status if status is not None else row["status"]
+            if row["status"] == "done" and new_status != "done":
+                # Coming back claims the role again, like registering does.
+                for old in self._require_free_role(conn, row["role"], row["name"]):
+                    self._take_role(conn, old, row["id"], row["name"], now)
             new_summary = summary.strip() if summary is not None else row["summary"]
             new_branch = detected_branch or row["branch"]
             conn.execute(
