@@ -26,7 +26,7 @@ from pathlib import Path
 from socketserver import TCPServer
 from urllib.parse import parse_qs, urlsplit
 
-from .cli import OPEN_KINDS, _git_worktrees, _worktree_of
+from .cli import OPEN_KINDS, _git_worktrees, _summary_is_old, _worktree_of
 
 DEFAULT_PORT = 8377
 _PORT_ATTEMPTS = 20
@@ -66,6 +66,9 @@ _SECURITY_HEADERS = (
     ("Cross-Origin-Resource-Policy", "same-origin"),
     ("Cache-Control", "no-store"),
 )
+
+# A bus that no command has opened since schema 5 does not have these yet.
+_NEW_SESSION_COLUMNS = "turn_managed, host_pid, summary_at, acted_at, blocked_on"
 
 _MESSAGE_COLUMNS = (
     "id, thread_id, topic, reply_to, from_session, to_session, kind, subject, "
@@ -191,7 +194,7 @@ class LiveFeed:
         self._roster_dirty = True
         self._roster_at = 0.0
         self._liveness_at = 0.0
-        self._has_turn_cols = False
+        self._session_cols = ""
         self._last_id = 0
         self._messages: list[dict] = []
         self._agents: dict[str, dict] = {}
@@ -302,19 +305,19 @@ class LiveFeed:
 
     def _read_roster(self) -> dict:
         """Re-read agents, claims, topics and worktrees, returning only what differs."""
-        if not self._has_turn_cols:
+        if self._session_cols != _NEW_SESSION_COLUMNS:
             cols = {r["name"] for r in self._select("PRAGMA table_info(sessions)")}
-            self._has_turn_cols = {"turn_managed", "host_pid"} <= cols
-        turn_cols = (
-            "turn_managed, host_pid"
-            if self._has_turn_cols
-            else "0 AS turn_managed, '' AS host_pid"
-        )
+            self._session_cols = (
+                _NEW_SESSION_COLUMNS
+                if set(_NEW_SESSION_COLUMNS.split(", ")) <= cols
+                else "0 AS turn_managed, '' AS host_pid, '' AS summary_at, "
+                "'' AS acted_at, 0 AS blocked_on"
+            )
         agents = {
             row["id"]: row
             for row in self._select(
                 "SELECT id, name, provider, model, role, cwd, branch, status, summary, "
-                f"created_at, heartbeat_at, {turn_cols} FROM sessions "
+                f"created_at, heartbeat_at, {self._session_cols} FROM sessions "
                 "ORDER BY heartbeat_at DESC LIMIT ?",
                 (_MAX_AGENTS,),
             )
@@ -326,6 +329,8 @@ class LiveFeed:
             row["topics"] = []
             row["worktree"] = _worktree_of(roots, row.pop("cwd"))
             row["turn_managed"] = bool(row.get("turn_managed"))
+            row["summary_old"] = _summary_is_old(row)
+            del row["acted_at"]  # it moves with every tool call
             raw_pid = row.pop("host_pid", "") or ""
             host_pids[agent_id] = raw_pid
             row["alive"] = _pid_alive(raw_pid)

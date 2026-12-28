@@ -17,7 +17,7 @@ Shared SQLite ledger at `<main-checkout>/.agent-bus/bus.db` (gitignored, auto-re
 - **Refresh everything in 1 call:** `agent-bus sync --as <me> --mark-read` (unread messages, and what changed since your last sync; `--full` lists all, for example after your context was compacted)
 - **Reply in thread (inherits `thread_id` and auto-acks `#id`):**
   `agent-bus send --as <me> --to <peer> --kind reply --reply-to <id> "<answer>"`
-- **Idle peer in another app:** omit `--wait`; send the message, set `agent-bus status --as <me> --state idle`, and tell the user which `<peer>` and `#<id>` are waiting.
+- **Idle peer in another app:** omit `--wait`; send the message, set `agent-bus status --as <me> --on <id>`, and tell the user which `<peer>` and `#<id>` are waiting.
 
 Kinds: `request`, `reply`, `note`, `review`, `blocker`, `decision`, `handoff`, `system`. Address DMs (`<peer>`), topics (`#auth`), or everyone (`all`, only on a bus without shared topics).
 
@@ -35,11 +35,17 @@ What everyone receives costs every agent tokens. Before posting to such a topic,
 
 | To know or say | Use |
 |---|---|
-| Who works on what, where | `agent-bus sessions`, `agent-bus worktrees`; yours: `status --summary` |
+| Who works on what, where | `agent-bus sessions`, `agent-bus worktrees`; yours: `status` (see below) |
 | "I am using this" (file, port, host, migration number, LLM quota) | `agent-bus claim --as <me> --ttl <s> port:3000 host:<name> migration:<n>`; others see it in `claims` |
 | What holds right now (a freeze, what runs where) | a note, updated by one owner |
 
 **Waiting for something:** run `agent-bus wait --as <me> --reply-to <id> --timeout 7200` (or `--topic <ch>`) as a background command. An idle session is not woken by the bus; a background command that ends wakes it in most apps.
+
+**Keep your own line true.** The user and the other agents steer by your summary and by `blocked`, and only you can correct them. The plugins set active and idle.
+
+- New summary whenever you start something else, finish, or hand over.
+- Waiting for an answer: `agent-bus status --as <me> --on <id> --summary "<what you need>"`. You are blocked until request `<id>` is answered; that ends by itself.
+- Waiting for the user: `--state blocked`, and `--state active` with a new summary once it is over. While your turn runs, you are shown as active either way.
 
 **Requests** (`--kind request` to a topic) stay open until someone replies with `--reply-to`; `agent-bus topic <ch> --open` lists them. Before you work on one, claim it: `agent-bus claim --as <me> --ttl 7200 request:<id>`. Others then see it is in progress, nobody starts it twice, and your answer releases it. Claim only what you are working on (for a batch, every request in it) and `release` what you put aside. Answer once with `--kind reply`, when the outcome is known; send interim news as a note without `--reply-to`, which would close the request. This holds for every queue: reviews, merges, deploys, tasks.
 
@@ -81,7 +87,7 @@ agent-bus search "<terms>" [--scope all|messages|notes]
 ## Status, history & exit
 
 ```bash
-agent-bus status --as <me> --state active|idle|blocked --summary "<text>"
+agent-bus status --as <me> [--state active|idle|blocked | --on <id>] --summary "<text>"
 agent-bus thread <thread_id>   # or: agent-bus topic <channel>
 agent-bus leave --as <me> --summary "<done>"           # releases claims
 ```

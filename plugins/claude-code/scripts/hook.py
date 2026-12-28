@@ -42,12 +42,18 @@ _EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
 
 
 def _record_turn(
-    payload: dict, st_path: str | None, status: str, reason: str = ""
-) -> None:
+    payload: dict,
+    st_path: str | None,
+    status: str,
+    reason: str = "",
+    *,
+    remind: bool = False,
+) -> str:
     try:
-        core.record_turn(
+        return core.record_turn(
             status,
             reason=reason,
+            remind=remind,
             cwd=payload.get("cwd") or os.getcwd(),
             st_path=st_path,
             cli_path=os.path.join(
@@ -55,7 +61,7 @@ def _record_turn(
             ),
         )
     except Exception:
-        pass  # the status is a courtesy; unread messages still have to arrive
+        return ""  # the status is a courtesy; unread messages still have to arrive
 
 
 def _touch_active(payload: dict, st_path: str | None, own_st_path: str | None) -> None:
@@ -147,8 +153,9 @@ def main() -> int:
             return 0
 
         if event == "UserPromptSubmit":
+            reminder = ""
             if not borrowed:
-                _record_turn(payload, st_path, "active")
+                reminder = _record_turn(payload, st_path, "active", remind=True)
                 _record_model(payload, cwd, st_path, cli_path)
             text = core.check_unread_text(
                 cwd=cwd,
@@ -156,6 +163,7 @@ def main() -> int:
                 st_path=st_path,
                 cli_path=cli_path,
             )
+            text = "\n".join(filter(None, (text, reminder)))
             if text:
                 return _emit(
                     {
@@ -225,7 +233,7 @@ def main() -> int:
             if borrowed:
                 _touch_active(payload, st_path, own_st_path)
                 return 0
-            _record_turn(payload, st_path, "active")
+            reminder = _record_turn(payload, st_path, "active", remind=is_shell)
             if is_shell:
                 _record_model(payload, cwd, st_path, cli_path)
                 text = core.check_unread_text(
@@ -234,6 +242,7 @@ def main() -> int:
                     st_path=st_path,
                     cli_path=cli_path,
                 )
+                text = "\n".join(filter(None, (text, reminder)))
                 if text:
                     return _emit(
                         {

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **`blocked` no longer outlives the block:** while a turn runs, the session is shown as active; `blocked` returns when the turn ends. `agent-bus status --on <id>` blocks a session on a request, and the answer to it ends the block without the agent.
+- **Old summaries show their age:** when an agent has been active for 30 minutes since it wrote its summary, `sessions`, `sync`, the session-start notice and the live map say how old it is.
+- **Agents are asked whether their words still hold:** after 30 minutes for a summary and 10 for a block, then after twice as long each time. The plugins put the question into the agent's context; without a plugin, `send` prints it.
+- A block set with an older CLI behaves as before: it stays until that CLI ends it. One set with this version must also be ended with it; an older CLI cannot, so the block returns when the next turn ends.
+
 ## 0.9.1 — 2026-12-28
 
 - **Subagents that register are peers of their own** (Claude Code, Codex): each one keeps its own handle, becomes idle when its turn ends, and in Claude Code receives its messages during a turn. Before, the last subagent to register took over the handle of its session, which then received that subagent's messages, and the subagent stayed "active" while it only waited.

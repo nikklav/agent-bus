@@ -50,8 +50,11 @@ DEFAULT_CLAIM_TTL = 1800
 STALE_WARN_SECONDS = 7200
 QUIET_WARN_SECONDS = 1800
 BUSY_RETRIES = 25
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 HEARTBEAT_SKIP_SECONDS = 30.0
+# How long a session's own words stand before it is asked whether they still hold.
+SUMMARY_OLD_SECONDS = 1800.0
+BLOCKED_OLD_SECONDS = 600.0
 # A waiting session stays listed as a live peer (sessions go stale after 2 h).
 WAIT_HEARTBEAT_SECONDS = 900.0
 # A new session is caught up on recent shared messages, not on the whole history.
@@ -79,7 +82,7 @@ Shared SQLite ledger at `<main-checkout>/.agent-bus/bus.db` (gitignored, auto-re
 - **Refresh everything in 1 call:** `agent-bus sync --as <me> --mark-read` (unread messages, and what changed since your last sync; `--full` lists all, for example after your context was compacted)
 - **Reply in thread (inherits `thread_id` and auto-acks `#id`):**
   `agent-bus send --as <me> --to <peer> --kind reply --reply-to <id> "<answer>"`
-- **Idle peer in another app:** omit `--wait`; send the message, set `agent-bus status --as <me> --state idle`, and tell the user which `<peer>` and `#<id>` are waiting.
+- **Idle peer in another app:** omit `--wait`; send the message, set `agent-bus status --as <me> --on <id>`, and tell the user which `<peer>` and `#<id>` are waiting.
 
 Kinds: `request`, `reply`, `note`, `review`, `blocker`, `decision`, `handoff`, `system`. Address DMs (`<peer>`), topics (`#auth`), or everyone (`all`, only on a bus without shared topics).
 
@@ -97,11 +100,17 @@ What everyone receives costs every agent tokens. Before posting to such a topic,
 
 | To know or say | Use |
 |---|---|
-| Who works on what, where | `agent-bus sessions`, `agent-bus worktrees`; yours: `status --summary` |
+| Who works on what, where | `agent-bus sessions`, `agent-bus worktrees`; yours: `status` (see below) |
 | "I am using this" (file, port, host, migration number, LLM quota) | `agent-bus claim --as <me> --ttl <s> port:3000 host:<name> migration:<n>`; others see it in `claims` |
 | What holds right now (a freeze, what runs where) | a note, updated by one owner |
 
 **Waiting for something:** run `agent-bus wait --as <me> --reply-to <id> --timeout 7200` (or `--topic <ch>`) as a background command. An idle session is not woken by the bus; a background command that ends wakes it in most apps.
+
+**Keep your own line true.** The user and the other agents steer by your summary and by `blocked`, and only you can correct them. The plugins set active and idle.
+
+- New summary whenever you start something else, finish, or hand over.
+- Waiting for an answer: `agent-bus status --as <me> --on <id> --summary "<what you need>"`. You are blocked until request `<id>` is answered; that ends by itself.
+- Waiting for the user: `--state blocked`, and `--state active` with a new summary once it is over. While your turn runs, you are shown as active either way.
 
 **Requests** (`--kind request` to a topic) stay open until someone replies with `--reply-to`; `agent-bus topic <ch> --open` lists them. Before you work on one, claim it: `agent-bus claim --as <me> --ttl 7200 request:<id>`. Others then see it is in progress, nobody starts it twice, and your answer releases it. Claim only what you are working on (for a batch, every request in it) and `release` what you put aside. Answer once with `--kind reply`, when the outcome is known; send interim news as a note without `--reply-to`, which would close the request. This holds for every queue: reviews, merges, deploys, tasks.
 
@@ -143,7 +152,7 @@ agent-bus search "<terms>" [--scope all|messages|notes]
 ## Status, history & exit
 
 ```bash
-agent-bus status --as <me> --state active|idle|blocked --summary "<text>"
+agent-bus status --as <me> [--state active|idle|blocked | --on <id>] --summary "<text>"
 agent-bus thread <thread_id>   # or: agent-bus topic <channel>
 agent-bus leave --as <me> --summary "<done>"           # releases claims
 ```
@@ -154,6 +163,24 @@ agent-bus leave --as <me> --summary "<done>"           # releases claims
 - **Keep messages short** — attach file paths or commit SHAs via `--ref` instead of pasting diffs or files.
 - **Never switch `bus.db` to WAL** (DELETE journal keeps host/container bind mounts safe).
 """
+
+# Without hooks nothing reports the end of a turn, so there "active" is the default.
+_UNBLOCK_SQL = """
+    UPDATE sessions
+    SET status = CASE
+            WHEN status != 'blocked' THEN status
+            WHEN turn_managed THEN 'idle' ELSE 'active' END,
+        blocked_at = '', blocked_on = 0
+"""
+_ADDED_SESSION_COLUMNS = (
+    ("turn_managed", "INTEGER NOT NULL DEFAULT 0"),
+    ("host_pid", "TEXT NOT NULL DEFAULT ''"),
+    ("summary_at", "TEXT NOT NULL DEFAULT ''"),
+    ("blocked_at", "TEXT NOT NULL DEFAULT ''"),
+    ("blocked_on", "INTEGER NOT NULL DEFAULT 0"),
+    ("reminded_at", "TEXT NOT NULL DEFAULT ''"),
+    ("acted_at", "TEXT NOT NULL DEFAULT ''"),
+)
 
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -171,7 +198,12 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         created_at TEXT NOT NULL,
         heartbeat_at TEXT NOT NULL,
         turn_managed INTEGER NOT NULL DEFAULT 0,
-        host_pid TEXT NOT NULL DEFAULT ''
+        host_pid TEXT NOT NULL DEFAULT '',
+        summary_at TEXT NOT NULL DEFAULT '',
+        blocked_at TEXT NOT NULL DEFAULT '',
+        blocked_on INTEGER NOT NULL DEFAULT 0,
+        reminded_at TEXT NOT NULL DEFAULT '',
+        acted_at TEXT NOT NULL DEFAULT ''
     )
     """,
     """
@@ -1758,15 +1790,9 @@ class AgentBus:
                     r["name"]
                     for r in conn.execute("PRAGMA table_info(sessions)").fetchall()
                 }
-                if sess_cols:
-                    if "turn_managed" not in sess_cols:
-                        conn.execute(
-                            "ALTER TABLE sessions ADD COLUMN turn_managed INTEGER NOT NULL DEFAULT 0"
-                        )
-                    if "host_pid" not in sess_cols:
-                        conn.execute(
-                            "ALTER TABLE sessions ADD COLUMN host_pid TEXT NOT NULL DEFAULT ''"
-                        )
+                for col, decl in _ADDED_SESSION_COLUMNS:
+                    if sess_cols and col not in sess_cols:
+                        conn.execute(f"ALTER TABLE sessions ADD COLUMN {col} {decl}")
                 for stmt in SCHEMA_STATEMENTS:
                     conn.execute(stmt)
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -1923,7 +1949,8 @@ class AgentBus:
                 """
                 UPDATE sessions
                 SET provider = ?, model = ?, role = ?, cwd = ?, branch = ?,
-                    status = 'active', summary = ?, heartbeat_at = ?,
+                    status = 'active', summary = ?, heartbeat_at = ?, summary_at = ?,
+                    blocked_at = '', blocked_on = 0, reminded_at = '',
                     turn_managed = CASE WHEN ? THEN 0 ELSE turn_managed END,
                     host_pid = CASE WHEN ? THEN '' ELSE host_pid END
                 WHERE id = ?
@@ -1935,6 +1962,7 @@ class AgentBus:
                     cwd,
                     branch,
                     summary.strip(),
+                    now,
                     now,
                     1 if reset_turn else 0,
                     1 if reset_turn else 0,
@@ -1967,8 +1995,8 @@ class AgentBus:
                 """
                 INSERT INTO sessions (
                     id, name, provider, model, role, cwd, branch,
-                    status, summary, last_seen_msg_id, created_at, heartbeat_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
+                    status, summary, last_seen_msg_id, created_at, heartbeat_at, summary_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
                 """,
                 (
                     sid,
@@ -1980,6 +2008,7 @@ class AgentBus:
                     branch,
                     summary.strip(),
                     seen,
+                    now,
                     now,
                     now,
                 ),
@@ -2377,43 +2406,106 @@ class AgentBus:
         status: str,
         reason: str = "",
         host_pid: str | None = None,
-    ) -> None:
+        remind: bool = False,
+    ) -> str:
         """Record what an app's hooks report: a turn runs ("active"), it ended
         ("idle"), or it ended because the usage limit is reached ("limited").
 
         While limited, ``reason`` stands in front of the summary. The next turn ends
-        that. ``blocked`` is the agent's own word, so turns leave it alone.
+        that. ``blocked`` is the agent's own word: it gives way to a running turn and
+        is back when the turn ends, until the agent or an answer takes it back.
+
+        With ``remind``, returns the question whether the agent's words still hold,
+        or "" when it is not due.
         """
 
-        def _op(conn) -> None:
+        def _op(conn) -> str:
             row = conn.execute(
-                "SELECT status, summary, host_pid FROM sessions WHERE name = ? AND status != 'done'",
+                "SELECT * FROM sessions WHERE name = ? AND status != 'done'",
                 (session_ref,),
             ).fetchone()
             if row is None:
-                return
+                return ""
+            now_ns = _now_ns()
+            now = _iso_from_ns(now_ns)
             old, summary, new = row["status"], row["summary"], status
+            blocked_at = row["blocked_at"]
             if old == "limited" and status != "idle" and LIMIT_SEPARATOR in summary:
                 summary = summary.partition(LIMIT_SEPARATOR)[2]
             if status == "limited":
                 summary = f"{reason}{LIMIT_SEPARATOR}{summary}"
-            elif old == "blocked" or (old == "limited" and status == "idle"):
+            elif status == "idle" and old == "limited":
                 new = old
+            elif old == "blocked" and not blocked_at:
+                # Set by a CLI from before schema 5, which could not end a block
+                # that turns bring back.
+                new = old
+            elif status == "idle" and blocked_at:
+                new = "blocked"
             next_pid = row["host_pid"] if host_pid is None else host_pid
             conn.execute(
                 "UPDATE sessions SET status = ?, summary = ?, heartbeat_at = ?, "
-                "turn_managed = 1, host_pid = ? WHERE name = ?",
-                (new, summary, _iso(), next_pid, session_ref),
+                "acted_at = ?, turn_managed = 1, host_pid = ? WHERE name = ?",
+                (new, summary, now, now, next_pid, session_ref),
             )
+            if not remind:
+                return ""
+            return self._reminder(conn, {**dict(row), "summary": summary}, now_ns)
 
-        self._run_write(_op)
+        return self._run_write(_op)
+
+    @staticmethod
+    def _reminder(conn, me, now_ns: int) -> str:
+        """Ask a session whether what it says about itself still holds, or return "".
+
+        Each pause is twice the last one while the words stay the same, so a
+        statement that remains true costs little. A block on a request is asked about
+        too: its addressee may have left, or answered somewhere else.
+        """
+        blocked, on = bool(me["blocked_at"]), me["blocked_on"]
+        # Timestamps have one fixed format, so they compare as text.
+        said = max(me["summary_at"], me["blocked_at"])
+        now_s = now_ns * 1e-9
+        if said:
+            wait = BLOCKED_OLD_SECONDS if blocked and not on else SUMMARY_OLD_SECONDS
+            said_s = _parse_iso_epoch(said)
+            if me["reminded_at"] > said:
+                wait = 2 * (_parse_iso_epoch(me["reminded_at"]) - said_s)
+            if now_s - said_s < wait:
+                return ""
+        elif me["reminded_at"]:
+            return ""  # said before the bus kept the time: one question is enough
+        conn.execute(
+            "UPDATE sessions SET reminded_at = ? WHERE id = ?",
+            (_iso_from_ns(now_ns), me["id"]),
+        )
+        text = me["summary"]
+        quote = f': "{text[:160]}{"..." if len(text) > 160 else ""}"' if text else ""
+        command = f"agent-bus status --as {me['name']}"
+        if blocked:
+            age = _age_str(me["blocked_at"], now_s)
+            until = f", until #{on} is answered" if on else ""
+            return (
+                f"[agent-bus] Others see you as blocked for {age}{until}{quote}. If that is "
+                f'over: {command} --state active --summary "<what you do now>"'
+            )
+        if not text:
+            return (
+                "[agent-bus] You have no summary on the bus. Say what you do: "
+                f'{command} --summary "<what you do now>"'
+            )
+        age = f" is {_age_str(said, now_s)} old" if said else ""
+        return (
+            f"[agent-bus] Your summary on the bus{age}{quote}. If it no longer fits: "
+            f'{command} --summary "<what you do now>"'
+        )
 
     def touch_active(self, *, session_ref: str) -> None:
         """Refresh heartbeat_at while a session is already active, without changing status."""
         self._run_write(
             lambda conn: conn.execute(
-                "UPDATE sessions SET heartbeat_at = ?, turn_managed = 1 "
-                "WHERE name = ? AND status = 'active'",
+                "UPDATE sessions SET heartbeat_at = ?1, acted_at = ?1, turn_managed = 1 "
+                "WHERE name = ?2 AND status = 'active'",
                 (_iso(), session_ref),
             )
         )
@@ -2426,7 +2518,13 @@ class AgentBus:
             home = _worktree_of(by_root, s["cwd"])
             if home:
                 by_root[home].append(
-                    {k: s[k] for k in ("name", "status", "summary", "heartbeat_at")}
+                    {
+                        k: s[k]
+                        for k in (
+                            *("name", "status", "blocked_on"),
+                            *("summary", "summary_at", "acted_at", "heartbeat_at"),
+                        )
+                    }
                 )
         return [{**w, "sessions": by_root[w["path"]]} for w in trees]
 
@@ -2437,9 +2535,19 @@ class AgentBus:
         status: str | None = None,
         summary: str | None = None,
         branch: str | None = None,
+        blocked_on: int | None = None,
     ) -> dict:
+        """Set what a session says about itself.
+
+        ``blocked_on`` names the open request it waits for: the session is then
+        blocked until that is answered.
+        """
         if status is not None and status not in VALID_STATUSES:
             raise ValueError(f"invalid status {status!r}; choose from {VALID_STATUSES}")
+        if blocked_on is not None:
+            if status not in (None, "blocked"):
+                raise ValueError(f"a session waiting for a message is not {status}")
+            status = "blocked"
         now = _iso()
         detected_branch = branch if branch is not None else _git_branch()
 
@@ -2452,13 +2560,30 @@ class AgentBus:
                     self._take_role(conn, old, row["id"], row["name"], now)
             new_summary = summary.strip() if summary is not None else row["summary"]
             new_branch = detected_branch or row["branch"]
+            blocked_at, on = row["blocked_at"], row["blocked_on"]
+            if status == "blocked":
+                if blocked_on is not None:
+                    self._require_open_request(conn, blocked_on)
+                blocked_at, on = now, blocked_on or 0
+            elif status is not None:
+                blocked_at, on = "", 0
             conn.execute(
                 """
                 UPDATE sessions
-                SET status = ?, summary = ?, branch = ?, heartbeat_at = ?
+                SET status = ?, summary = ?, branch = ?, heartbeat_at = ?,
+                    summary_at = ?, blocked_at = ?, blocked_on = ?
                 WHERE id = ?
                 """,
-                (new_status, new_summary, new_branch, now, row["id"]),
+                (
+                    new_status,
+                    new_summary,
+                    new_branch,
+                    now,
+                    row["summary_at"] if summary is None else now,
+                    blocked_at,
+                    on,
+                    row["id"],
+                ),
             )
             return dict(
                 conn.execute(
@@ -2476,8 +2601,14 @@ class AgentBus:
             new_summary = summary.strip() if summary is not None else row["summary"]
             conn.execute(
                 "UPDATE sessions SET status = 'done', summary = ?, heartbeat_at = ?, "
-                "turn_managed = 0, host_pid = '' WHERE id = ?",
-                (new_summary, now, row["id"]),
+                "turn_managed = 0, host_pid = '', blocked_at = '', blocked_on = 0, "
+                "summary_at = ? WHERE id = ?",
+                (
+                    new_summary,
+                    now,
+                    row["summary_at"] if summary is None else now,
+                    row["id"],
+                ),
             )
             released = conn.execute(
                 "DELETE FROM claims WHERE session_id = ?", (row["id"],)
@@ -2654,7 +2785,7 @@ class AgentBus:
             )
             msg_id = cur.lastrowid
             conn.execute(
-                "UPDATE sessions SET heartbeat_at = ? WHERE id = ?",
+                "UPDATE sessions SET heartbeat_at = ?1, acted_at = ?1 WHERE id = ?2",
                 (now, sender["id"]),
             )
             msg = {
@@ -2677,6 +2808,11 @@ class AgentBus:
             }
             if target_warning:
                 msg["target_warning"] = target_warning
+            # Hooks ask where the agent is sure to read it; without them, ask here.
+            if not sender["turn_managed"]:
+                reminder = self._reminder(conn, sender, now_ns)
+                if reminder:
+                    msg["reminder"] = reminder
             return msg
 
         sent = self._run_write(_op)
@@ -2990,7 +3126,7 @@ class AgentBus:
 
     @staticmethod
     def _close_message(conn, message_id: int, now: str) -> None:
-        """Mark a message as answered and end the claim of whoever worked on it."""
+        """Mark a message as answered; end the claim on it and the wait for it."""
         conn.execute(
             "UPDATE messages SET acked_at = COALESCE(acked_at, ?) WHERE id = ?",
             (now, message_id),
@@ -2998,6 +3134,7 @@ class AgentBus:
         conn.execute(
             "DELETE FROM claims WHERE resource = ?", (f"request:{message_id}",)
         )
+        conn.execute(f"{_UNBLOCK_SQL} WHERE blocked_on = ?", (message_id,))
 
     def ack(self, *, session_ref: str, message_id: int) -> dict:
         now = _iso()
@@ -3448,6 +3585,21 @@ class AgentBus:
 
         return self._run_write(_op)
 
+    def open_requests_of(self, *, session_ref: str, limit: int = 3) -> list[int]:
+        """Return the newest requests of a session that nobody has answered yet."""
+
+        def _op(conn) -> list[int]:
+            me = self._resolve_session(conn, session_ref)
+            kinds = ",".join("?" * len(OPEN_KINDS))
+            rows = conn.execute(
+                f"SELECT id FROM messages WHERE from_session = ? AND acked_at IS NULL "
+                f"AND kind IN ({kinds}) ORDER BY id DESC LIMIT ?",
+                (me["id"], *OPEN_KINDS, limit),
+            ).fetchall()
+            return [r[0] for r in rows]
+
+        return self._run_read(_op)
+
     @staticmethod
     def _require_open_request(conn, message_id: int) -> None:
         msg = conn.execute(
@@ -3747,6 +3899,7 @@ class AgentBus:
         lines: list[str] = ["# Agent Bus Export", ""]
         if sessions:
             lines.append("## Active Sessions")
+            now_s = time.time()
             for s in sessions:
                 role = f" — {s['role']}" if s.get("role") else ""
                 topics = (
@@ -3754,9 +3907,9 @@ class AgentBus:
                     if s.get("topics")
                     else ""
                 )
-                summ = f": {s['summary']}" if s.get("summary") else ""
                 lines.append(
-                    f"- **{s['name']}** (`{s['id']}`, {s['provider']}, {s['status']}){topics}{role}{summ}"
+                    f"- **{s['name']}** (`{s['id']}`, {s['provider']}, {_state_text(s)})"
+                    f"{topics}{role}{_summary_text(s, now_s)}"
                 )
             lines.append("")
 
@@ -3816,6 +3969,10 @@ class AgentBus:
             old_msgs = conn.execute(
                 "DELETE FROM messages WHERE created_at < ?", (cutoff,)
             ).rowcount
+            conn.execute(
+                f"{_UNBLOCK_SQL} WHERE blocked_on > 0 "
+                "AND blocked_on NOT IN (SELECT id FROM messages)"
+            )
             conn.execute(
                 """
                 DELETE FROM subscriptions
@@ -3891,6 +4048,10 @@ MCP_TOOLS: list[dict] = [
                 "mark_read": {"type": "boolean", "default": True},
                 "limit": {"type": "integer", "default": 20},
                 "status": {"type": "string", "enum": list(VALID_STATUSES)},
+                "blocked_on": {
+                    "type": "integer",
+                    "description": "Blocked until this request id is answered",
+                },
                 "summary": {"type": "string"},
                 "subscribe_topics": {"type": "array", "items": {"type": "string"}},
                 "unsubscribe_topics": {"type": "array", "items": {"type": "string"}},
@@ -3988,6 +4149,8 @@ _MCP_DROP_KEYS = frozenset(
         "to_provider",
         "turn_managed",
         "host_pid",
+        "reminded_at",
+        "acted_at",
     }
 )
 # Container and payload keys that must stay present even when empty ([] or "").
@@ -4016,7 +4179,7 @@ def _compact_mcp(obj: object) -> object:
         for k, v in obj.items():
             if k in _MCP_DROP_KEYS:
                 continue
-            if k == "has_more_unread" and not v:
+            if k in ("has_more_unread", "blocked_on") and not v:
                 continue
             if k not in _MCP_KEEP_KEYS and (
                 v is None or v == "" or v == [] or v is False
@@ -4086,8 +4249,14 @@ def _dispatch_mcp_tool(bus: AgentBus, name: str, arguments: dict) -> str:
             raise ValueError("'summary' must be a string")
         if st == "done":
             return _dump_json(_compact_mcp(bus.leave(session_ref=me, summary=summ)))
-        if st is not None or summ is not None:
-            bus.update_status(session_ref=me, status=st, summary=summ)
+        on = arguments.get("blocked_on")
+        if st is not None or summ is not None or on is not None:
+            bus.update_status(
+                session_ref=me,
+                status=st,
+                summary=summ,
+                blocked_on=int(on) if on is not None else None,
+            )
         snap = bus.sync(
             session_ref=me,
             mark_read=bool(arguments.get("mark_read", True)),
@@ -4514,6 +4683,35 @@ def _print_messages(
         print("  (+more unread; pass --limit)")
 
 
+def _state_text(s: dict) -> str:
+    """Return a session's status with the request it waits for."""
+    return (
+        f"{s['status']} (waits for #{s['blocked_on']})"
+        if s["blocked_on"]
+        else s["status"]
+    )
+
+
+def _summary_is_old(s: dict) -> bool:
+    """Return whether a session kept working long after it wrote its summary.
+
+    Its heartbeat does not count: that also moves while it only waits.
+    """
+    if not (s["summary"] and s["summary_at"] and s["acted_at"]):
+        return False
+    worked = _parse_iso_epoch(s["acted_at"]) - _parse_iso_epoch(s["summary_at"])
+    return worked >= SUMMARY_OLD_SECONDS
+
+
+def _summary_text(s: dict, now_s: float) -> str:
+    """Return a session's summary, with its age when that matters."""
+    if not s["summary"]:
+        return ""
+    old = _summary_is_old(s)
+    said = f" (said {_age_str(s['summary_at'], now_s)} ago)" if old else ""
+    return f" — {s['summary']}{said}"
+
+
 def _swap_synced(bus_dir: str, name: str, lines: dict[str, str]) -> dict[str, str]:
     """Remember what this session's sync showed; return what the last one did."""
     path = os.path.join(bus_dir, f".synced-{name}")
@@ -4571,14 +4769,16 @@ def _print_sync(
         own = [f"#{t}" for t in p.get("topics") or [] if t not in STANDARD_TOPICS]
         topics = f" | {' '.join(own)}" if own else ""
         role = f" | {p['role']}" if p.get("role") else ""
-        summary = f" — {p['summary']}" if p.get("summary") else ""
-        rest = f"{topics}{role}{summary}"
-        # A peer turns idle after every turn; only being stuck is news.
-        stuck = p["status"] if p["status"] in ("blocked", "limited") else ""
+        rest = f"{topics}{role}"
+        # A peer turns active and idle with every turn; only being stuck is news.
+        stuck = "limited" if p["status"] == "limited" else ""
+        if p["blocked_at"]:
+            stuck += f"blocked {p['blocked_on']}"
         age = _age_str(p["heartbeat_at"], now_s)
         sections["peers"][p["name"]] = (
-            stuck + rest,
-            f"  {p['name']} ({p['provider']}) {p['status']} {age}{rest}",
+            f"{stuck}{rest} — {p['summary']}",
+            f"  {p['name']} ({p['provider']}) {_state_text(p)} {age}{rest}"
+            f"{_summary_text(p, now_s)}",
         )
     for c in snap["claims"]:
         note = f" — {c['note']}" if c.get("note") else ""
@@ -4644,9 +4844,9 @@ def _print_worktrees(rows: list[dict]) -> None:
         gone = " (folder missing)" if not w["exists"] else ""
         print(f"{w['path']} [{w['branch'] or 'detached'}]{gone}")
         for s in w["sessions"]:
-            summary = f" — {s['summary']}" if s["summary"] else ""
             print(
-                f"  {s['name']} {s['status']} {_age_str(s['heartbeat_at'], now_s)}{summary}"
+                f"  {s['name']} {_state_text(s)} {_age_str(s['heartbeat_at'], now_s)}"
+                f"{_summary_text(s, now_s)}"
             )
         if not w["sessions"]:
             print("  (no live session)")
@@ -4667,10 +4867,10 @@ def _print_sessions(sessions: list[dict], *, as_json: bool) -> None:
         role = f" | {s['role']}" if s.get("role") else ""
         branch = f" | {s['branch']}" if s.get("branch") else ""
         unread = f" | unread:{s['unread']}" if s.get("unread") else ""
-        summary = f" — {s['summary']}" if s.get("summary") else ""
         print(
-            f"{s['name']} ({s['id']}) {s['model'] or s['provider']} {s['status']} "
-            f"{_age_str(s['heartbeat_at'], now_s)}{topics}{role}{branch}{unread}{summary}"
+            f"{s['name']} ({s['id']}) {s['model'] or s['provider']} {_state_text(s)} "
+            f"{_age_str(s['heartbeat_at'], now_s)}{topics}{role}{branch}{unread}"
+            f"{_summary_text(s, now_s)}"
         )
 
 
@@ -4735,6 +4935,13 @@ def build_parser():
     st = sub.add_parser("status", help="Update session status, summary, and heartbeat")
     st.add_argument("--as", dest="me", default=None)
     st.add_argument("--state", choices=VALID_STATUSES, default=None)
+    st.add_argument(
+        "--on",
+        type=int,
+        default=None,
+        metavar="ID",
+        help="blocked until this request is answered",
+    )
     st.add_argument("--summary", default=None)
 
     lv = sub.add_parser("leave", help="Mark session done and release its claims")
@@ -4984,9 +5191,10 @@ _CMD_SPECS: dict[str, tuple[dict[str, tuple[str, str]], dict[str, object]]] = {
         {
             "--as": ("me", "str"),
             "--state": ("state", "str"),
+            "--on": ("on", "int"),
             "--summary": ("summary", "str"),
         },
-        {"me": None, "state": None, "summary": None},
+        {"me": None, "state": None, "on": None, "summary": None},
     ),
     "leave": (
         {"--as": ("me", "str"), "--summary": ("summary", "str")},
@@ -5721,12 +5929,21 @@ def main(argv: list[str] | None = None) -> int:
                     session_ref=_require_me(args.me),
                     status=args.state,
                     summary=args.summary,
+                    blocked_on=args.on,
                 )
                 if args.json:
                     print(_dump_json(row))
-                else:
-                    extra = f" — {row['summary']}" if row["summary"] else ""
-                    print(f"ok {row['name']} {row['status']}{extra}")
+                    return 0
+                extra = f" — {row['summary']}" if row["summary"] else ""
+                print(f"ok {row['name']} {_state_text(row)}{extra}")
+                if args.state == "blocked" and args.on is None:
+                    asked = bus.open_requests_of(session_ref=row["name"])
+                    if asked:
+                        ids = ", ".join(f"#{i}" for i in asked)
+                        print(
+                            f"Waiting for an answer to {ids}? Add --on <id>, and the "
+                            "block ends by itself when it is answered."
+                        )
                 return 0
 
             if args.cmd == "leave":
@@ -5751,6 +5968,8 @@ def main(argv: list[str] | None = None) -> int:
                     refs=args.ref,
                 )
                 warn = msg.get("target_warning")
+                if msg.get("reminder") and not args.json:
+                    print(msg["reminder"])
                 if args.wait is not None:
                     if warn and "status=done" in warn:
                         if args.json:
