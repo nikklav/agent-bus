@@ -1755,7 +1755,13 @@ def test_turn_managed_host_pid_touch_active_and_v3_migration(tmp_path):
     assert "turn_managed" not in compact["session"]
     assert "host_pid" not in compact["session"]
 
+    # A new process may register under the old name: the old one says nothing about it.
+    bus.register(name="dev", provider=after["provider"])
+    again = bus.list_sessions(include_all=True)[0]
+    assert (again["turn_managed"], again["host_pid"]) == (0, "")
+
     # leave resets turn_managed and host_pid.
+    bus.set_turn(session_ref="dev", status="active", host_pid="darwin:host|123|456")
     bus.leave(session_ref="dev")
     left = bus.list_sessions(include_all=True)[0]
     assert (left["status"], left["turn_managed"], left["host_pid"]) == ("done", 0, "")

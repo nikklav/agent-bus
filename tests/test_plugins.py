@@ -1550,6 +1550,20 @@ def test_non_shell_and_pre_tool_hooks_track_turns_and_host_pid(
         assert read_out == {}
         assert len(bus.inbox(session_ref="me", unread_only=True)) == 1
 
+    # A new session that finds the name through sync drops the process of the old one.
+    bus.set_turn(session_ref="me", status="active", host_pid="old-host|old-boot|1")
+    sync_cmd = "agent-bus sync --as me"
+    fire(
+        post,
+        **{key: "s2" for key in ("session_id", "conversation_id", "conversationId")},
+        tool_name="Bash" if client != "antigravity" else "run_command",
+        tool_input={"command": sync_cmd},
+        toolCall={"name": "run_command", "args": {"CommandLine": sync_cmd}},
+    )
+    assert me_row()["host_pid"] == (
+        "old-host|old-boot|1" if sys.platform == "win32" else ""
+    )
+
 
 def test_claude_failure_subagent_heartbeat_and_manual_status_cache(
     tmp_path: Path,

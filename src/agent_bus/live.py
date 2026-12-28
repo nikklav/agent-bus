@@ -74,7 +74,7 @@ _SECURITY_HEADERS = (
 )
 
 # A bus that no command has opened since schema 5 does not have these yet.
-_NEW_SESSION_COLUMNS = "turn_managed, host_pid, summary_at, acted_at, blocked_on"
+_NEW_SESSION_COLUMNS = "host_pid, summary_at, acted_at, blocked_on"
 
 _MESSAGE_COLUMNS = (
     "id, thread_id, topic, reply_to, from_session, to_session, kind, subject, "
@@ -83,7 +83,7 @@ _MESSAGE_COLUMNS = (
 
 
 def _local_host_identity() -> tuple[str, str]:
-    """Return ``(host_prefix, boot_or_ns_id)`` matching ``_hook_core.host_identity``."""
+    """Return the same as ``_hook_core.host_identity``."""
     if sys.platform == "win32":
         return "", ""
     import socket
@@ -116,21 +116,13 @@ def _local_host_identity() -> tuple[str, str]:
         except Exception:
             pass
     elif sys.platform.startswith("linux"):
-        parts: list[str] = []
+        # Containers can share a host name and a boot, but not each other's PIDs.
         try:
+            prefix += ":" + os.readlink("/proc/self/ns/pid")
             with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as fh:
-                b = fh.read().strip()
-            if b:
-                parts.append(b)
+                boot = fh.read().strip()
         except OSError:
-            pass
-        try:
-            ns = os.readlink("/proc/1/ns/pid")
-            if ns:
-                parts.append(ns)
-        except OSError:
-            pass
-        boot = "/".join(parts).replace("|", "_")
+            return "", ""
     return prefix, boot
 
 
@@ -313,8 +305,7 @@ class LiveFeed:
             self._session_cols = (
                 _NEW_SESSION_COLUMNS
                 if set(_NEW_SESSION_COLUMNS.split(", ")) <= cols
-                else "0 AS turn_managed, '' AS host_pid, '' AS summary_at, "
-                "'' AS acted_at, 0 AS blocked_on"
+                else "'' AS host_pid, '' AS summary_at, '' AS acted_at, 0 AS blocked_on"
             )
         agents = {
             row["id"]: row
@@ -331,7 +322,6 @@ class LiveFeed:
         for agent_id, row in agents.items():
             row["topics"] = []
             row["worktree"] = _worktree_of(roots, row.pop("cwd"))
-            row["turn_managed"] = bool(row.get("turn_managed"))
             row["summary_old"] = _summary_is_old(row)
             del row["acted_at"]  # it moves with every tool call
             raw_pid = row.pop("host_pid", "") or ""

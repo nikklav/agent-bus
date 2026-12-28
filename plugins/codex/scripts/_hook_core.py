@@ -941,7 +941,7 @@ _LIMIT_WORDS = (
 
 
 def host_identity() -> tuple[str, str]:
-    """Return ``(host_prefix, boot_or_ns_id)`` for same-OS PID liveness checks."""
+    """Return where a PID is valid and the boot it belongs to, or two empty strings."""
     global _HOST_IDENTITY
     if _HOST_IDENTITY is not None:
         return _HOST_IDENTITY
@@ -979,21 +979,13 @@ def host_identity() -> tuple[str, str]:
         except Exception:
             pass
     elif sys.platform.startswith("linux"):
-        parts: list[str] = []
+        # Containers can share a host name and a boot, but not each other's PIDs.
         try:
+            prefix += ":" + os.readlink("/proc/self/ns/pid")
             with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as fh:
-                b = fh.read().strip()
-            if b:
-                parts.append(b)
+                boot = fh.read().strip()
         except OSError:
-            pass
-        try:
-            ns = os.readlink("/proc/1/ns/pid")
-            if ns:
-                parts.append(ns)
-        except OSError:
-            pass
-        boot = "/".join(parts).replace("|", "_")
+            prefix = ""
     _HOST_IDENTITY = (prefix, boot)
     return _HOST_IDENTITY
 
@@ -1060,11 +1052,10 @@ def _stable_host_pid(state: dict, bus_dir: str, me: str) -> tuple[str | None, bo
             state["host_pid"] = [bus_dir, me, candidate]
             return candidate, True
         return None, False
+    # The bus may still hold the process of an earlier session with this name.
     state["ppid"] = ppid
-    if cur_published:
-        state["host_pid"] = [bus_dir, me, ""]
-        return "", True
-    return None, True
+    state["host_pid"] = [bus_dir, me, ""]
+    return "", True
 
 
 def limit_reason(error: object, *, known: bool = False) -> str:

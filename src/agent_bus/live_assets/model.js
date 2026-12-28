@@ -7,8 +7,9 @@ export const KINDS = {
 export const MAX_MESSAGES = 5000;
 const SNAPSHOT_SIZE = 500;
 const PAST_AFTER_MS = 2 * 3600 * 1000;
-// Apps without turn hooks leave an agent "active" for good, so after this long
-// without a sign of life it no longer counts as working.
+// Apps without turn hooks leave an agent "active" for good, and an interrupted
+// turn reports no end, so after this long without a sign of life an agent no
+// longer counts as working.
 const QUIET_AFTER_MS = 30 * 60 * 1000;
 
 export class Model {
@@ -163,8 +164,7 @@ export class Model {
     if (agent.status === "done") return "left";
     if (this.isPast(agent, now)) return "silent";
     if (agent.status === "active") {
-      if (agent.alive === false) return "idle";
-      return !agent.turn_managed && now - agent.seenAt > QUIET_AFTER_MS ? "idle" : "working";
+      return agent.alive === false || now - agent.seenAt > QUIET_AFTER_MS ? "idle" : "working";
     }
     return agent.status;
   }
