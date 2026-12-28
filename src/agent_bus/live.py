@@ -100,22 +100,19 @@ def _local_host_identity() -> tuple[str, str]:
         try:
             import ctypes
             import ctypes.util
-            import struct
 
             lib = ctypes.util.find_library("c")
             if lib:
-                libc = ctypes.CDLL(lib)
-                buf = ctypes.create_string_buffer(16)
-                size = ctypes.c_size_t(16)
+                buf = ctypes.create_string_buffer(64)
+                size = ctypes.c_size_t(len(buf))
+                # Not kern.boottime: it moves whenever the clock is corrected.
                 if (
-                    libc.sysctlbyname(
-                        b"kern.boottime", buf, ctypes.byref(size), None, 0
+                    ctypes.CDLL(lib).sysctlbyname(
+                        b"kern.bootsessionuuid", buf, ctypes.byref(size), None, 0
                     )
                     == 0
                 ):
-                    sec = struct.unpack("q", buf.raw[:8])[0]
-                    if sec > 0:
-                        boot = str(sec)
+                    boot = buf.value.decode("ascii")
         except Exception:
             pass
     elif sys.platform.startswith("linux"):

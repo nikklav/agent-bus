@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_bus import AgentBus, __version__, install_plugin
+from agent_bus import AgentBus, __version__, install_plugin, live
 from agent_bus import main as cli_main
 from agent_bus.cli import _iso
 
@@ -1512,7 +1512,10 @@ def test_non_shell_and_pre_tool_hooks_track_turns_and_host_pid(
     fire(end)
     assert me_row()["status"] == "idle"
     if sys.platform != "win32":
-        assert me_row()["host_pid"].endswith(f"|{os.getpid()}")
+        # The live map compares this with its own copy of the host identity.
+        assert me_row()["host_pid"] == "|".join(
+            [*live._local_host_identity(), str(os.getpid())]
+        )
 
     # PreToolUse on a long tool flips idle -> active immediately without triggering claim checks.
     pre_out = fire(
