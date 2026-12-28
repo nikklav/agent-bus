@@ -25,7 +25,7 @@ import os
 import sys
 import time
 
-__version__ = "0.9.1"
+__version__ = "0.10.0"
 
 _ASCII_LOWER_ALNUM = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
 _NAME_CHARS = _ASCII_LOWER_ALNUM | frozenset("_-")
