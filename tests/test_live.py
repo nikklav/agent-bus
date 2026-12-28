@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_bus import AgentBus, live
+from agent_bus import AgentBus, __version__, live
 
 
 @pytest.fixture
@@ -95,6 +95,7 @@ def test_stream_starts_with_history_then_sends_only_changes(bus_dir, open_tab):
     name, snapshot = tab.next()
     assert name == "snapshot"
     assert snapshot["project"] == "project"
+    assert snapshot["version"] == __version__
     assert {a["name"]: a["topics"] for a in snapshot["agents"]} == {
         "api": ["tasks"],
         "ui": [],

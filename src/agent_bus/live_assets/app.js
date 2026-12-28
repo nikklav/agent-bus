@@ -519,6 +519,7 @@ function refreshMap() {
   for (const { topic } of model.jobs) if (!topics.has(topic)) topics.set(topic, []);
   map.show({ agents: shown, subscriptions: topics, messages: model.messages, rules: model.topics, jobs: model.jobs });
   $("project").textContent = model.project || "agent-bus";
+  $("version").textContent = model.version && `agent-bus ${model.version}`;
   document.title = model.project ? `${model.project} live` : "agent-bus live";
   $("summary").textContent = model.state === "ready"
     ? [...Object.entries(counts).filter(([, count]) => count).map(([state, count]) => `${count} ${stateName(state)}`),

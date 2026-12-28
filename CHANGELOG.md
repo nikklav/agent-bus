@@ -6,6 +6,7 @@
 - **Old summaries show their age:** when an agent has been active for 30 minutes since it wrote its summary, `sessions`, `sync`, the session-start notice and the live map say how old it is.
 - **Agents are asked whether their words still hold:** after 30 minutes for a summary and 10 for a block, then after twice as long each time. The plugins put the question into the agent's context; without a plugin, `send` prints it.
 - A block set with an older CLI behaves as before: it stays until that CLI ends it. One set with this version must also be ended with it; an older CLI cannot, so the block returns when the next turn ends.
+- **Live map shows the version:** the agent-bus version it runs stands in small text in the bottom right corner.
 
 ## 0.9.1 — 2026-12-28
 
