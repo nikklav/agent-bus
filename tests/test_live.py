@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -340,9 +341,7 @@ def test_bus_from_before_topic_rules_still_shows(bus_dir, open_tab):
     assert (snapshot["state"], snapshot["topics"]) == ("ready", [])
 
 
-def test_live_reports_turn_managed_and_detects_exited_process(
-    bus_dir, server, open_tab, monkeypatch
-):
+def test_live_detects_exited_process(bus_dir, server, open_tab, monkeypatch):
     if sys.platform == "win32":
         pytest.skip("POSIX PID liveness checks are skipped on Windows")
     monkeypatch.setattr(live, "_LIVENESS_SECONDS", 0.05)
@@ -354,27 +353,21 @@ def test_live_reports_turn_managed_and_detects_exited_process(
     try:
         local_pid = f"{live._LOCAL_HOST_PREFIX}|{live._LOCAL_BOOT_ID}|{proc.pid}"
         bus.set_turn(session_ref="worker", status="active", host_pid=local_pid)
+        # Same boot, but a PID that only means something in another container.
         bus.set_turn(
             session_ref="remote",
             status="active",
-            host_pid="linux:other-container|boot-x|999999",
+            host_pid=f"linux:other-container|{live._LOCAL_BOOT_ID}|999999",
         )
         tab = open_tab()
         _, snapshot = tab.next()
         by_name = {a["name"]: a for a in snapshot["agents"]}
         assert "host_pid" not in by_name["worker"]
-        assert (by_name["plain"]["turn_managed"], by_name["plain"]["alive"]) == (
-            False,
-            None,
-        )
-        assert (by_name["worker"]["turn_managed"], by_name["worker"]["alive"]) == (
-            True,
-            True,
-        )
-        assert (by_name["remote"]["turn_managed"], by_name["remote"]["alive"]) == (
-            True,
-            None,
-        )
+        assert {name: a["alive"] for name, a in by_name.items()} == {
+            "plain": None,
+            "worker": True,
+            "remote": None,
+        }
 
         # Killing the host process flips alive -> False without touching bus.db.
         proc.terminate()
@@ -433,12 +426,13 @@ def test_bus_from_v3_without_turn_columns_still_shows_and_migrates(bus_dir, open
     tab = open_tab()
     _, snapshot = tab.next()
     assert snapshot["state"] == "ready"
-    assert (
-        snapshot["agents"][0]["turn_managed"],
-        snapshot["agents"][0]["alive"],
-    ) == (False, None)
+    assert snapshot["agents"][0]["alive"] is None
 
-    # In-place v3 -> v4 migration on the same inode is picked up live.
-    AgentBus(bus_dir).set_turn(session_ref="a", status="active")
+    # An in-place migration on the same inode is picked up live.
+    AgentBus(bus_dir).set_turn(
+        session_ref="a",
+        status="active",
+        host_pid=f"{live._LOCAL_HOST_PREFIX}|{live._LOCAL_BOOT_ID}|{os.getpid()}",
+    )
     agents = tab.until("agents")["agents"]
-    assert agents[0]["turn_managed"] is True
+    assert agents[0]["alive"] is (None if sys.platform == "win32" else True)

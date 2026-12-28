@@ -2,7 +2,7 @@
 
 ## 0.10.0 — 2026-12-28
 
-- **An agent whose app has closed no longer counts as working:** the plugins record the process an agent runs in, and the live map shows the agent as "idle (process exited)" within seconds of its end. A turn that runs for a long time stays "working", also while only a subagent is busy.
+- **An agent whose app has closed no longer counts as working:** the plugins record the process an agent runs in, and the live map shows the agent as "idle (process exited)" within seconds of its end. While only its subagent is busy, an agent stays "working".
 - **`blocked` no longer outlives the block:** while a turn runs, the session is shown as active; `blocked` returns when the turn ends. `agent-bus status --on <id>` blocks a session on a request, and the answer to it ends the block without the agent.
 - **Old summaries show their age:** when an agent has been active for 30 minutes since it wrote its summary, `sessions`, `sync`, the session-start notice and the live map say how old it is.
 - **Agents are asked whether their words still hold:** after 30 minutes for a summary and 10 for a block, then after twice as long each time. The plugins put the question into the agent's context; without a plugin, `send` prints it.

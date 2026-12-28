@@ -1942,17 +1942,15 @@ class AgentBus:
             sid = existing["id"]
             if explicit_sid is not None and explicit_sid != sid:
                 raise ValueError(f"session name {name!r} already belongs to id {sid!r}")
-            reset_turn = (
-                existing["status"] == "done" or provider != existing["provider"]
-            )
+            # Whoever registers may be a new process under an old name, so its hooks
+            # must report the turn and the process again.
             conn.execute(
                 """
                 UPDATE sessions
                 SET provider = ?, model = ?, role = ?, cwd = ?, branch = ?,
                     status = 'active', summary = ?, heartbeat_at = ?, summary_at = ?,
                     blocked_at = '', blocked_on = 0, reminded_at = '',
-                    turn_managed = CASE WHEN ? THEN 0 ELSE turn_managed END,
-                    host_pid = CASE WHEN ? THEN '' ELSE host_pid END
+                    turn_managed = 0, host_pid = ''
                 WHERE id = ?
                 """,
                 (
@@ -1964,8 +1962,6 @@ class AgentBus:
                     summary.strip(),
                     now,
                     now,
-                    1 if reset_turn else 0,
-                    1 if reset_turn else 0,
                     sid,
                 ),
             )
