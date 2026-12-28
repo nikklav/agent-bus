@@ -1054,6 +1054,8 @@ def _stable_host_pid(state: dict, bus_dir: str, me: str) -> tuple[str | None, bo
         return None, False
     # The bus may still hold the process of an earlier session with this name.
     state["ppid"] = ppid
+    if cur_entry == [bus_dir, me, ""]:
+        return None, True
     state["host_pid"] = [bus_dir, me, ""]
     return "", True
 
