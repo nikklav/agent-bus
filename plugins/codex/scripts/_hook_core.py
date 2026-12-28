@@ -924,6 +924,7 @@ def record_model(
 
 
 _TURN_REFRESH_SECONDS = 30
+_REMIND_CHECK_SECONDS = 300
 _TRANSIENT_SHELLS = frozenset(
     {"sh", "dash", "bash", "zsh", "fish", "ash", "ksh", "mksh", "busybox", "env"}
 )
@@ -1090,37 +1091,55 @@ def record_turn(
     st_path: str | None,
     cli_path: str | None = None,
     track_pid: bool = True,
-) -> None:
+    remind: bool = False,
+) -> str:
     """Show the session as active while a turn runs, then as idle or limited.
 
     Opens the bus only when that changes, when the host process identity is first
     confirmed, and periodically during a turn so heartbeats stay current.
+
+    Pass ``remind`` only when the app shows the agent what the hook returns: the
+    result is then the bus's question whether the agent's status and summary still
+    hold, or "" when none is due.
     """
     _, _, bus_dir = resolve_paths(cwd, workspace_paths)
     if not bus_dir or not os.path.isfile(os.path.join(bus_dir, "bus.db")):
-        return
+        return ""
     state = load_state(st_path)
     me = get_session_handle(state, bus_dir)
     if not me:
-        return
+        return ""
     host_pid_update: str | None = None
     pid_dirty = False
     if track_pid and st_path:
         host_pid_update, pid_dirty = _stable_host_pid(state, bus_dir, me)
     turn, now = [bus_dir, me, status], time.time()
     last = state.get("turn")
-    if isinstance(last, list) and last[:3] == turn and host_pid_update is None:
+    remind = remind and now - state.get("remind_check", 0) >= _REMIND_CHECK_SECONDS
+    if (
+        isinstance(last, list)
+        and last[:3] == turn
+        and host_pid_update is None
+        and not remind
+    ):
         if status != "active" or now - last[3] < _TURN_REFRESH_SECONDS:
             if pid_dirty and state.get("ppid"):
                 save_state(st_path, state)
-            return
+            return ""
     cli = load_cli(cli_path)
     with cli.AgentBus(bus_dir, busy_timeout_ms=_HOOK_BUSY_TIMEOUT_MS) as bus:
-        bus.set_turn(
-            session_ref=me, status=status, reason=reason, host_pid=host_pid_update
+        reminder = bus.set_turn(
+            session_ref=me,
+            status=status,
+            reason=reason,
+            host_pid=host_pid_update,
+            remind=remind,
         )
     state["turn"] = [*turn, now]
+    if remind:
+        state["remind_check"] = now
     save_state(st_path, state)
+    return reminder
 
 
 def touch_active(
@@ -1203,9 +1222,13 @@ def session_start_summary(
     lines = [f"[agent-bus] Active coordination bus detected at {bus_dir}."]
     if peers:
         peer_strs = []
+        now_s = time.time()
         for p in peers[:8]:
-            summ = f" — {p['summary'][:60]}" if p.get("summary") else ""
-            peer_strs.append(f"{p['name']} ({p['provider']}, {p['status']}{summ})")
+            short = {**p, "summary": p["summary"][:60]}
+            peer_strs.append(
+                f"{p['name']} ({p['provider']}, {cli._state_text(p)}"
+                f"{cli._summary_text(short, now_s)})"
+            )
         extra = f" (+{len(peers) - 8} more)" if len(peers) > 8 else ""
         lines.append(f"Active peers: {', '.join(peer_strs)}{extra}")
         for role, rule in _ROLE_RULES.items():

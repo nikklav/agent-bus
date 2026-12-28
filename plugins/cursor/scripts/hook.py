@@ -34,11 +34,14 @@ def _state_path(payload: dict) -> str | None:
     )
 
 
-def _record_turn(payload: dict, status: str, reason: str = "") -> None:
+def _record_turn(
+    payload: dict, status: str, reason: str = "", *, remind: bool = False
+) -> str:
     try:
-        core.record_turn(
+        return core.record_turn(
             status,
             reason=reason,
+            remind=remind,
             cwd=payload.get("cwd"),
             workspace_paths=payload.get("workspace_roots"),
             st_path=_state_path(payload),
@@ -47,7 +50,7 @@ def _record_turn(payload: dict, status: str, reason: str = "") -> None:
             ),
         )
     except Exception:
-        pass  # the status is a courtesy; unread messages still have to arrive
+        return ""  # the status is a courtesy; unread messages still have to arrive
 
 
 def main() -> int:
@@ -121,7 +124,7 @@ def main() -> int:
                     workspace_paths=roots,
                     st_path=st_path,
                 )
-            _record_turn(payload, "active")
+            reminder = _record_turn(payload, "active", remind=is_shell)
             if is_shell:
                 core.record_model(
                     payload.get("model"),
@@ -138,6 +141,7 @@ def main() -> int:
                     st_path=st_path,
                     cli_path=cli_path,
                 )
+                text = "\n".join(filter(None, (text, reminder)))
                 if text:
                     return _emit({"additional_context": text})
             return _emit({})

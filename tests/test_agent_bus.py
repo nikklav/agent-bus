@@ -1512,6 +1512,151 @@ def test_sync_prints_only_what_changed_since_the_last_one(tmp_path, capsys):
     assert "Needs a key" in run("--json", "sync", "--as", "me")
 
 
+def test_block_on_a_request_ends_with_its_answer(tmp_path, capsys):
+    bus_dir = str(tmp_path / "bus")
+    bus = AgentBus(bus_dir)
+    for name in ("dev", "ops"):
+        bus.register(name=name, provider="claude-code")
+    ask = bus.send(from_ref="dev", to_ref="ops", body="Merge?", kind="request")["id"]
+
+    def dev():
+        return next(s for s in bus.list_sessions() if s["name"] == "dev")
+
+    def status(*args):
+        code = bus_mod.main(["--bus-dir", bus_dir, "status", "--as", "dev", *args])
+        return code, "".join(capsys.readouterr())
+
+    # A bare block names the request it could be tied to.
+    assert f"#{ask}? Add --on" in status("--state", "blocked")[1]
+    assert status("--on", str(ask), "--summary", "Needs the merge")[0] == 0
+    bus.set_turn(session_ref="dev", status="active")
+    assert (dev()["status"], dev()["blocked_on"]) == ("active", ask)
+    bus.set_turn(session_ref="dev", status="idle")
+    # Interim news is no answer, and a new summary does not end the wait.
+    bus.send(from_ref="ops", to_ref="dev", body="Testing it")
+    status("--summary", "Needs the merge soon")
+    assert (dev()["status"], dev()["blocked_on"]) == ("blocked", ask)
+
+    bus.send(from_ref="ops", to_ref="dev", body="Done", kind="reply", reply_to=ask)
+    assert (dev()["status"], dev()["blocked_on"], dev()["blocked_at"]) == (
+        "idle",
+        0,
+        "",
+    )
+    # Too late to wait for it, which must not leave a block that nothing ends.
+    code, out = status("--on", str(ask))
+    assert code != 0 and "not waiting for an answer" in out
+    assert dev()["status"] == "idle"
+
+    # Pruning the request ends the wait as well.
+    lost = bus.send(from_ref="dev", to_ref="ops", body="Merge?", kind="request")["id"]
+    bus.update_status(session_ref="dev", blocked_on=lost)
+    bus.prune(days=0)
+    assert (dev()["status"], dev()["blocked_on"]) == ("idle", 0)
+
+
+def test_old_words_show_their_age_and_are_questioned_ever_less_often(
+    tmp_path, monkeypatch, capsys
+):
+    bus_dir = str(tmp_path / "bus")
+    bus = AgentBus(bus_dir)
+    start = time.time_ns()
+    clock = [0]
+    monkeypatch.setattr(time, "time_ns", lambda: start + clock[0] * 60_000_000_000)
+    monkeypatch.setattr(time, "time", lambda: start * 1e-9 + clock[0] * 60)
+
+    def at(minute):
+        clock[0] = minute
+        return bus.set_turn(session_ref="dev", status="active", remind=True)
+
+    def run(*args):
+        assert bus_mod.main(["--bus-dir", bus_dir, *args]) == 0
+        return capsys.readouterr().out
+
+    bus.register(name="me", provider="codex")
+    bus.register(name="dev", provider="claude-code", summary="Parser")
+    asked = [m for m in range(0, 260, 5) if at(m)]
+    assert asked == [30, 60, 120, 240]
+    assert "said 4h ago" in run("sessions")
+
+    # Saying it anew starts over; an older age alone is no news for the others.
+    run("sync", "--as", "me")
+    clock[0] = 300
+    run("status", "--as", "dev", "--summary", "Lexer")
+    assert "Lexer" in run("sync", "--as", "me") and "said" not in run("sessions")
+    assert [m for m in range(300, 340, 5) if at(m)] == [330]
+    assert "said 35m ago" in run("sessions")
+    assert "dev" not in run("sync", "--as", "me")
+
+    # A block is questioned sooner, one that an answer ends as late as a summary.
+    run("status", "--as", "dev", "--state", "blocked")
+    assert next(m for m in range(335, 400, 5) if at(m)) == 345
+    ask = bus.send(from_ref="dev", to_ref="me", body="Key?", kind="request")["id"]
+    bus.update_status(session_ref="dev", blocked_on=ask)
+    assert next(m for m in range(345, 400, 5) if at(m)) == 375
+
+    # Only waiting is no work, so it does not make a true summary look old.
+    run("status", "--as", "dev", "--state", "idle", "--summary", "Free")
+    clock[0] = 475
+    bus.sync(session_ref="dev")
+    assert "said" not in run("sessions")
+
+
+def test_block_from_an_older_cli_stays_until_that_cli_ends_it(tmp_path):
+    bus = AgentBus(str(tmp_path / "bus"))
+    bus.register(name="dev", provider="claude-code")
+
+    def old_cli(status):  # does not know the newer columns
+        with sqlite3.connect(bus.db_path) as conn:
+            conn.execute("UPDATE sessions SET status = ?", (status,))
+
+    def after_a_turn():
+        for status in ("active", "idle"):
+            bus.set_turn(session_ref="dev", status=status)
+        return bus.list_sessions()[0]["status"]
+
+    old_cli("blocked")
+    assert after_a_turn() == "blocked"
+    old_cli("active")
+    assert after_a_turn() == "idle"
+
+
+def test_bus_with_only_some_of_the_newer_columns_gets_the_rest(tmp_path):
+    bus = AgentBus(str(tmp_path / "bus"))
+    bus.register(name="dev", provider="claude-code")
+    bus.close()
+    with sqlite3.connect(bus.db_path) as conn:
+        for col in (
+            "summary_at",
+            "blocked_at",
+            "blocked_on",
+            "reminded_at",
+            "acted_at",
+        ):
+            conn.execute(f"ALTER TABLE sessions DROP COLUMN {col}")
+        conn.execute("PRAGMA user_version = 4")
+    row = AgentBus(bus.bus_dir).update_status(session_ref="dev", status="blocked")
+    assert row["status"] == "blocked" and row["blocked_at"]
+
+
+def test_agent_without_hooks_is_questioned_when_it_sends(tmp_path, monkeypatch, capsys):
+    bus_dir = str(tmp_path / "bus")
+    bus = AgentBus(bus_dir)
+    bus.register(name="dev", provider="windsurf", summary="Parser")
+    bus.update_status(session_ref="dev", status="blocked")
+    later = time.time_ns() + 11 * 60_000_000_000
+    monkeypatch.setattr(time, "time_ns", lambda: later)
+
+    def send():
+        args = ["send", "--as", "dev", "--to", "all", "Hi"]
+        assert bus_mod.main(["--bus-dir", bus_dir, *args]) == 0
+        return capsys.readouterr().out.splitlines()
+
+    first = send()
+    assert "blocked for 11m" in first[0] and first[-1].startswith("sent #")
+    assert len(send()) == 1
+
+
 def test_turn_managed_host_pid_touch_active_and_v3_migration(tmp_path):
     bus_dir = tmp_path / "bus"
     bus_dir.mkdir()

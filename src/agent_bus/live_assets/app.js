@@ -57,7 +57,9 @@ const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
 const badge = (kind) => h("span", { className: "badge", data: { kind }, title: kind }, KINDS[kind]);
 const stateName = (state) => (state === "limited" ? "at a usage limit" : state);
 const stateLabel = (agent) =>
-  agent.status === "active" && agent.alive === false ? "idle (process exited)" : stateName(agent.state);
+  (agent.status === "active" && agent.alive === false ? "idle (process exited)" : stateName(agent.state))
+  + (agent.blocked_on ? `, waits for #${agent.blocked_on}` : "");
+const summaryAge = (agent) => (agent.summary_old ? `written ${ago(Date.parse(agent.summary_at))}` : "");
 const jobsOf = (agent) => model.jobs.filter((job) => job.agent === agent.id);
 const stopClass = (agent) =>
   `stop ${agent.past ? "past" : agent.state === "working" && jobsOf(agent).length ? "taken" : agent.state}`;
@@ -188,7 +190,7 @@ const progressOf = (topic) => (topic.taken ? `${topic.taken} of ${topic.open} in
 
 function agentRow(row, agent) {
   cells(row, { className: stopClass(agent) }, agent.name, ago(agent.seenAt),
-    [`${agent.model || agent.provider}, ${doing(agent)}`, agent.summary || agent.role].filter(Boolean).join(". "));
+    [`${agent.model || agent.provider}, ${doing(agent)}`, agent.summary || agent.role, summaryAge(agent)].filter(Boolean).join(". "));
 }
 
 function claimRow(row, claim) {
@@ -336,7 +338,7 @@ function showFocus() {
   const jobs = model.jobs.filter((job) => (agent ? job.agent : job.topic) === focus.id);
   const members = agent ? [] : [...model.agents.values()].filter((a) => a.topics.includes(focus.id));
   // Rebuild only on change, so links in the card stay clickable under load.
-  const key = JSON.stringify([focus, agent && { ...agent, seenAt: ago(agent.seenAt), heartbeat_at: 0 },
+  const key = JSON.stringify([focus, agent && { ...agent, seenAt: ago(agent.seenAt), heartbeat_at: 0 }, agent && summaryAge(agent),
     claims.map((c) => c.resource), members.map((a) => a.id), rules, jobs.map((j) => [j.id, lasting(j.since), model.agents.get(j.agent)?.state]),
     rules?.waiting.length && lasting(rules.waitingSince)]);
   if (key === focusKey) return;
@@ -357,7 +359,8 @@ function showFocus() {
         label[0].toUpperCase()}${label.slice(1)}, seen ${ago(agent.seenAt)}.`),
       ...jobs.map((job) => jobLine(job, "topic")),
       agent.role ? h("p", { dir: "auto" }, agent.role) : "",
-      agent.summary ? h("p", { dir: "auto" }, agent.summary) : "",
+      agent.summary ? h("p", { dir: "auto" }, agent.summary,
+        summaryAge(agent) && h("span", { className: "soft" }, ` (${summaryAge(agent)})`)) : "",
       agent.branch ? h("p", { className: "soft" }, `Branch ${agent.branch}`) : "",
       agent.worktree ? h("p", { className: "soft" }, `Worktree ${agent.worktree.split("/").pop()}`) : "",
       agent.topics.length ? h("p", { className: "tags" }, ...agent.topics.map((t) => link("topic", t, `#${t}`))) : "",
@@ -485,7 +488,7 @@ function showTooltip(target, node) {
   tip.replaceChildren(...(agent
     ? [h("strong", {}, agent.name), `${agent.model || agent.provider}, ${stateLabel(agent)}, seen ${ago(agent.seenAt)}`,
       ...jobs.slice(0, 4).map((job) => line(`#${job.topic}: ${short(job.title) || `request ${job.id}`}`, lasting(job.since))),
-      agent.summary ? h("div", { dir: "auto" }, agent.summary.slice(0, 160)) : ""]
+      agent.summary ? h("div", { dir: "auto" }, agent.summary.slice(0, 160), summaryAge(agent) && ` (${summaryAge(agent)})`) : ""]
     : [h("strong", {}, `#${target.id}`), node.members.length ? plural(node.members.length, "subscriber") : "Nobody here receives it",
       ...jobs.slice(0, 6).map((job) => line(`${model.nameOf(job.agent)}: ${short(job.title) || `request ${job.id}`}`, lasting(job.since))),
       waiting.length ? line(`${plural(waiting.length, "request")} waiting`, `the oldest for ${lasting(Date.parse(waiting[0].created_at))}`) : ""]));

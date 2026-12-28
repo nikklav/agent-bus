@@ -11,6 +11,7 @@ import pytest
 
 from agent_bus import AgentBus, __version__, install_plugin
 from agent_bus import main as cli_main
+from agent_bus.cli import _iso
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGINS_DIR = REPO_ROOT / "plugins"
@@ -1257,15 +1258,65 @@ def test_status_follows_the_turn(
     fire(start)
     assert status() == "active"
 
-    # "blocked" is the agent's own word, so turns do not overwrite it.
+    # "blocked" gives way while a turn runs, and only the agent takes it back.
     bus.update_status(session_ref="me", status="blocked")
     fire(end)
     fire(start)
+    assert status() == "active"
+    fire(end)
     assert status() == "blocked"
+    fire(start)
+    bus.update_status(session_ref="me", status="active")
+    fire(end)
+    assert status() == "idle"
     # A session that left does not come back by itself.
     bus.leave(session_ref="me")
     fire(end)
     assert bus.list_sessions(include_all=True)[0]["status"] == "done"
+
+
+@pytest.mark.parametrize(
+    ("client", "event"),
+    [
+        ("claude-code", "UserPromptSubmit"),
+        ("claude-code", "PostToolUse"),
+        ("codex", "UserPromptSubmit"),
+        ("cursor", "postToolUse"),
+        ("antigravity", "PreInvocation"),
+    ],
+)
+def test_agent_is_asked_once_whether_an_old_summary_still_holds(
+    tmp_path: Path, client: str, event: str
+) -> None:
+    import sqlite3
+
+    (tmp_path / ".git").mkdir()
+    bus = AgentBus(str(tmp_path / ".agent-bus"))
+    bus.register(name="me", provider=client, summary="Parser")
+    data = str(tmp_path)
+    env = {"CLAUDE_PLUGIN_DATA": data, "PLUGIN_DATA": data, "HOME": data}
+    env |= {"CURSOR_PLUGIN_DATA": data, "XDG_STATE_HOME": data, "AGENT_BUS_AS": "me"}
+
+    def fire() -> str:
+        payload = {
+            **{"session_id": "s1", "conversation_id": "s1", "conversationId": "s1"},
+            **{"hook_event_name": event, "hookEventName": event, "cwd": data},
+            **{"workspace_roots": [data], "workspacePaths": [data]},
+            **{"tool_name": "Bash", "tool_input": {"command": "true"}},
+        }
+        hook = PLUGINS_DIR / client / "scripts" / "hook.py"
+        return _run_hook(hook, payload, cwd=tmp_path, env_extra=env).stdout
+
+    assert "summary" not in fire()
+    with sqlite3.connect(bus.db_path) as conn:
+        conn.execute("UPDATE sessions SET summary_at = ?", (_iso(-40 * 60),))
+    for path in tmp_path.rglob("*agent_bus_state_*.json"):
+        state = json.loads(path.read_text(encoding="utf-8"))
+        state["remind_check"] = 0
+        path.write_text(json.dumps(state), encoding="utf-8")
+    asked = fire()
+    assert "40m old" in asked and "Parser" in asked
+    assert "summary" not in fire()
 
 
 @pytest.mark.parametrize(
