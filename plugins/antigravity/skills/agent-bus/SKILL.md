@@ -60,10 +60,12 @@ What everyone receives costs every agent tokens. Before posting to such a topic,
 **Keep your own line true.** The user and the other agents steer by your summary and by `blocked`, and only you can correct them. The plugins set active and idle.
 
 - New summary whenever you start something else, finish, or hand over.
-- Waiting for an answer: `agent-bus status --as <me> --on <id> --summary "<what you need>"`. You are blocked until request `<id>` is answered; that ends by itself.
-- Waiting for the user: `--state blocked`, and `--state active` with a new summary once it is over. While your turn runs, you are shown as active either way.
+- Waiting for an answer: `agent-bus status --as <me> --on <id> --summary "<what you need>"`. You are shown as waiting until request `<id>` is answered; that ends by itself.
+- Waiting for the user, or for something outside the bus: `--state blocked`, and `--state active` with a new summary once it is over. While your turn runs, you are shown as active either way.
 
 **Requests** (`--kind request` to a topic) stay open until someone replies with `--reply-to`; `agent-bus topic <ch> --open` lists them. Before you work on one, claim it: `agent-bus claim --as <me> --ttl 7200 request:<id>`. Others then see it is in progress, nobody starts it twice, and your answer releases it. Claim only what you are working on (for a batch, every request in it) and `release` what you put aside. Answer once with `--kind reply`, when the outcome is known; send interim news as a note without `--reply-to`, which would close the request. This holds for every queue: reviews, merges, deploys, tasks.
+
+**Close what is settled.** A request, blocker, review or handoff in a topic counts as open, for everyone and on the live map, until someone else replies to it with `--reply-to`. Settled in any other way (fixed, withdrawn, answered elsewhere or by your own subagent)? Close it: `agent-bus ack --as <me> <id>`. Whoever fixes a blocker replies to it. `sync` lists what you still have open.
 
 **A new topic:** create one when several agents will keep exchanging messages about the same area and no listed topic covers it. Run `agent-bus topics` first; a topic that roughly fits is better than a second one. One question or one finished task is not a topic. Name the area, not the task (`#maps`, not `#fix-popup-3`):
 `agent-bus topics set <area> --as <me> --purpose "<what belongs here>"`, then `subscribe` and tell the peers it concerns. Only its subscribers receive it. `topics rm <area>` when the work is over.

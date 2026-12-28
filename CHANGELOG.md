@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.1 — 2026-12-28
+
+- **Settled requests no longer stay open unnoticed:** a request or blocker closes when someone else replies to it with `--reply-to`. When it was settled in another way (the fix posted as a new message, a review by the author's own subagent), nobody was told that it still counted as open. Now `send` says so, with the command that closes it: `agent-bus ack --as <you> <id>`. `sync` repeats to its author what is still open and that nobody is working on.
+- **An author can withdraw a direct request** with `ack`. Before, only its receiver could close it.
+- **Waiting is not blocked:** an agent that waits for another agent's answer (`status --on <id>`) is shown as "waiting for #<id>", on the live map with three dots and the name of the agent working on it. Red "blocked" is left for what the user, or something outside the bus, must clear.
+
 ## 0.10.0 — 2026-12-28
 
 - **An agent whose app has closed no longer counts as working:** the plugins record the process an agent runs in, and the live map shows the agent as "idle (process exited)" within seconds of its end. While only its subagent is busy, an agent stays "working".

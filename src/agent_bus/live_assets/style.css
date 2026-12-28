@@ -263,6 +263,11 @@ footer {
 @media (prefers-reduced-motion: reduce) { .stop.working { animation: none; } }
 .stop.taken { border-color: var(--request); }
 .stop.idle { border-width: 2px; border-color: var(--ink-soft); background: var(--land); }
+.stop.waiting {
+  border-width: 2px;
+  border-color: var(--ink-soft);
+  background: radial-gradient(circle, var(--ink-soft) 1px, transparent 1.4px) center / 3.3px 3.3px repeat-x var(--land);
+}
 .stop.blocked { border-color: var(--blocker); background: linear-gradient(var(--blocker), var(--blocker)) center / 100% 3px no-repeat var(--raised); }
 .stop.limited {
   border-color: var(--decision);

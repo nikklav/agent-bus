@@ -1269,6 +1269,66 @@ def test_requests_stay_open_until_answered_and_warn_without_a_receiver(bus):
     assert queue() == [second["id"]]
 
 
+def test_an_item_settled_without_an_answer_is_pointed_out_until_it_is_closed(
+    tmp_path, capsys
+):
+    bus_dir = str(tmp_path / "bus")
+    bus = AgentBus(bus_dir)
+    for name in ("dev", "ops"):
+        bus.register(name=name, provider="codex", topics=["board"])
+
+    def run(*args):
+        assert bus_mod.main(["--bus-dir", bus_dir, *args]) == 0
+        return capsys.readouterr().out
+
+    def post(kind, body="Tests hang"):
+        return bus.send(from_ref="dev", to_ref="#board", kind=kind, body=body)["id"]
+
+    # The fix of a blocker is often posted on its own, naming the blocker.
+    blocker = post("blocker")
+    out = run("send", "--as", "ops", "--to", "#board", f"Unblocked #{blocker}.")
+    assert f"Still open: #{blocker}" in out and f"ack --as ops {blocker}" in out
+    assert "Still open" not in run(
+        "send", "--as", "ops", "--to", "#board", f"See #{blocker}0"
+    )
+
+    # An author's own reply leaves its request open: it may be an update.
+    ask = post("request", "Review the plan")
+    out = run(
+        *("send", "--as", "dev", "--to", "#board", "--kind", "reply"),
+        *("--reply-to", str(ask), "My subagent reviewed it"),
+    )
+    assert f"Still open: #{ask}" in out
+
+    # The author is told at every sync, but not about work somebody has taken.
+    for _ in range(2):
+        out = run("sync", "--as", "dev", "--mark-read")
+        assert f"#{blocker} blocker" in out and f"#{ask} request" in out
+    assert "open from you" not in run("sync", "--as", "ops")
+    bus.claim(session_ref="ops", resource=f"request:{ask}")
+    out = run("sync", "--as", "dev")
+    assert f"#{blocker} blocker" in out and f"#{ask} request" not in out
+
+    run("ack", "--as", "dev", str(ask))
+    assert "Still open" not in run(
+        *("send", "--as", "ops", "--to", "#board"),
+        *("--reply-to", str(blocker), f"Fixed #{blocker}"),
+    )
+    assert bus.get_topic("board", open_only=True) == []
+    assert "open from you" not in run("sync", "--as", "dev")
+
+
+def test_a_direct_request_is_closed_by_either_side_only(bus):
+    for name in ("dev", "ops", "other"):
+        bus.register(name=name, provider="codex")
+    ask = bus.send(from_ref="dev", to_ref="ops", kind="request", body="Key?")["id"]
+    with pytest.raises(PermissionError):
+        bus.ack(session_ref="other", message_id=ask)
+    assert bus.open_requests_of(session_ref="dev") == [ask]
+    bus.ack(session_ref="dev", message_id=ask)
+    assert bus.open_requests_of(session_ref="dev") == []
+
+
 def test_single_roles_have_one_holder_and_pass_on_with_their_queue(bus):
     bus.register(name="ops", provider="codex", role="deployer")
     bus.topics_init(session_ref="ops")
@@ -1536,6 +1596,10 @@ def test_block_on_a_request_ends_with_its_answer(tmp_path, capsys):
     bus.send(from_ref="ops", to_ref="dev", body="Testing it")
     status("--summary", "Needs the merge soon")
     assert (dev()["status"], dev()["blocked_on"]) == ("blocked", ask)
+    # Others see it wait for an answer, not stuck on something they must clear.
+    assert bus_mod.main(["--bus-dir", bus_dir, "sessions"]) == 0
+    out = capsys.readouterr().out
+    assert f"waiting for #{ask}" in out and "blocked" not in out
 
     bus.send(from_ref="ops", to_ref="dev", body="Done", kind="reply", reply_to=ask)
     assert (dev()["status"], dev()["blocked_on"], dev()["blocked_at"]) == (

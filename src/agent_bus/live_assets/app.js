@@ -56,9 +56,13 @@ const clock = (ms) => (ms ? (ms >= today ? timeOnly : dayAndTime).format(ms) : "
 const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
 const badge = (kind) => h("span", { className: "badge", data: { kind }, title: kind }, KINDS[kind]);
 const stateName = (state) => (state === "limited" ? "at a usage limit" : state);
-const stateLabel = (agent) =>
-  (agent.status === "active" && agent.alive === false ? "idle (process exited)" : stateName(agent.state))
-  + (agent.blocked_on ? `, waits for #${agent.blocked_on}` : "");
+const stateLabel = (agent) => {
+  const state = agent.status === "active" && agent.alive === false ? "idle (process exited)" : stateName(agent.state);
+  if (!agent.blocked_on) return state;
+  const job = model.jobs.find(({ id }) => id === agent.blocked_on);
+  return (state === "waiting" ? `waiting for #${agent.blocked_on}` : `${state}, waits for #${agent.blocked_on}`)
+    + (job ? ` (${model.nameOf(job.agent)} is on it)` : "");
+};
 const summaryAge = (agent) => (agent.summary_old ? `written ${ago(Date.parse(agent.summary_at))}` : "");
 const jobsOf = (agent) => model.jobs.filter((job) => job.agent === agent.id);
 const stopClass = (agent) =>
@@ -199,7 +203,7 @@ function claimRow(row, claim) {
     [model.nameOf(claim.session_id), claim.note].filter(Boolean).join(": "));
 }
 
-const STATES = ["blocked", "limited", "working", "idle", "silent", "left"]; // in order of interest
+const STATES = ["blocked", "limited", "working", "waiting", "idle", "silent", "left"]; // in order of interest
 const audience = (who) => (who === "everyone" || who === "subscribers" ? who : `role ${who.split(",").join(" or ")}`);
 const agentsIn = (path) => [...model.agents.values()].filter((a) => !a.past && a.worktree === path);
 
@@ -338,7 +342,7 @@ function showFocus() {
   const jobs = model.jobs.filter((job) => (agent ? job.agent : job.topic) === focus.id);
   const members = agent ? [] : [...model.agents.values()].filter((a) => a.topics.includes(focus.id));
   // Rebuild only on change, so links in the card stay clickable under load.
-  const key = JSON.stringify([focus, agent && { ...agent, seenAt: ago(agent.seenAt), heartbeat_at: 0 }, agent && summaryAge(agent),
+  const key = JSON.stringify([focus, agent && { ...agent, seenAt: ago(agent.seenAt), heartbeat_at: 0 }, agent && [summaryAge(agent), stateLabel(agent)],
     claims.map((c) => c.resource), members.map((a) => a.id), rules, jobs.map((j) => [j.id, lasting(j.since), model.agents.get(j.agent)?.state]),
     rules?.waiting.length && lasting(rules.waitingSince)]);
   if (key === focusKey) return;
@@ -501,7 +505,7 @@ function showTooltip(target, node) {
 function refreshMap() {
   const now = Date.now();
   const shown = [], topics = new Map();
-  const counts = { working: 0, idle: 0, blocked: 0, limited: 0 };
+  const counts = { working: 0, waiting: 0, idle: 0, blocked: 0, limited: 0 };
   for (const agent of model.agents.values()) {
     agent.past = model.isPast(agent, now);
     agent.state = model.stateOf(agent, now);

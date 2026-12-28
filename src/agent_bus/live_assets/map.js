@@ -636,7 +636,8 @@ export class TransitMap {
       g.stroke();
       return;
     }
-    const blocked = state === "blocked", limited = state === "limited", idle = state === "idle";
+    const blocked = state === "blocked", limited = state === "limited", waiting = state === "waiting";
+    const idle = state === "idle" || waiting;
     const turning = state === "working" && !this.busy.has(stop.id); // rim is on the flow layer
     g.arc(stop.x, stop.y, idle ? r * 0.85 : turning ? Math.max(0, r - this.#rim() / 2) : r, 0, 7);
     g.fillStyle = idle ? c.land : c.raised;
@@ -649,6 +650,14 @@ export class TransitMap {
       g.moveTo(stop.x - r * 0.8, stop.y);
       g.lineTo(stop.x + r * 0.8, stop.y);
       g.stroke();
+    }
+    if (waiting) { // three dots, as in "to be continued"
+      g.fillStyle = c.inkSoft;
+      for (const side of [-1, 0, 1]) {
+        g.beginPath();
+        g.arc(stop.x + side * r * 0.36, stop.y, Math.max(0.8, r * 0.11), 0, 7);
+        g.fill();
+      }
     }
     if (limited) { // a pause sign
       const bar = Math.max(1, r * 0.2);

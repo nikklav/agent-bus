@@ -25,7 +25,7 @@ import os
 import sys
 import time
 
-__version__ = "0.10.0"
+__version__ = "0.10.1"
 
 _ASCII_LOWER_ALNUM = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
 _NAME_CHARS = _ASCII_LOWER_ALNUM | frozenset("_-")
@@ -109,10 +109,12 @@ What everyone receives costs every agent tokens. Before posting to such a topic,
 **Keep your own line true.** The user and the other agents steer by your summary and by `blocked`, and only you can correct them. The plugins set active and idle.
 
 - New summary whenever you start something else, finish, or hand over.
-- Waiting for an answer: `agent-bus status --as <me> --on <id> --summary "<what you need>"`. You are blocked until request `<id>` is answered; that ends by itself.
-- Waiting for the user: `--state blocked`, and `--state active` with a new summary once it is over. While your turn runs, you are shown as active either way.
+- Waiting for an answer: `agent-bus status --as <me> --on <id> --summary "<what you need>"`. You are shown as waiting until request `<id>` is answered; that ends by itself.
+- Waiting for the user, or for something outside the bus: `--state blocked`, and `--state active` with a new summary once it is over. While your turn runs, you are shown as active either way.
 
 **Requests** (`--kind request` to a topic) stay open until someone replies with `--reply-to`; `agent-bus topic <ch> --open` lists them. Before you work on one, claim it: `agent-bus claim --as <me> --ttl 7200 request:<id>`. Others then see it is in progress, nobody starts it twice, and your answer releases it. Claim only what you are working on (for a batch, every request in it) and `release` what you put aside. Answer once with `--kind reply`, when the outcome is known; send interim news as a note without `--reply-to`, which would close the request. This holds for every queue: reviews, merges, deploys, tasks.
+
+**Close what is settled.** A request, blocker, review or handoff in a topic counts as open, for everyone and on the live map, until someone else replies to it with `--reply-to`. Settled in any other way (fixed, withdrawn, answered elsewhere or by your own subagent)? Close it: `agent-bus ack --as <me> <id>`. Whoever fixes a blocker replies to it. `sync` lists what you still have open.
 
 **A new topic:** create one when several agents will keep exchanging messages about the same area and no listed topic covers it. Run `agent-bus topics` first; a topic that roughly fits is better than a second one. One question or one finished task is not a topic. Name the area, not the task (`#maps`, not `#fix-popup-3`):
 `agent-bus topics set <area> --as <me> --purpose "<what belongs here>"`, then `subscribe` and tell the peers it concerns. Only its subscribers receive it. `topics rm <area>` when the work is over.
@@ -2480,9 +2482,9 @@ class AgentBus:
         command = f"agent-bus status --as {me['name']}"
         if blocked:
             age = _age_str(me["blocked_at"], now_s)
-            until = f", until #{on} is answered" if on else ""
+            state = f"waiting for #{on}" if on else "blocked"
             return (
-                f"[agent-bus] Others see you as blocked for {age}{until}{quote}. If that is "
+                f"[agent-bus] Others see you as {state} for {age}{quote}. If that is "
                 f'over: {command} --state active --summary "<what you do now>"'
             )
         if not text:
@@ -2727,6 +2729,12 @@ class AgentBus:
 
             resolved_thread = thread_id.strip() if thread_id else ""
             acked_at = None
+            # A post about a blocker is often its solution, sent without --reply-to.
+            still_open = [
+                o["id"]
+                for o in self._open_in_topics(conn, "blocker")
+                if _names_message(body, o["id"])
+            ]
             if reply_to is not None:
                 parent = conn.execute(
                     "SELECT thread_id, topic, from_session, to_session, kind, acked_at, reply_to "
@@ -2755,6 +2763,14 @@ class AgentBus:
                     if kind in ("review", "handoff") and parent_asks and same_place:
                         acked_at = now
                     self._close_message(conn, reply_to, now)
+                    still_open = [i for i in still_open if i != reply_to]
+                elif (
+                    parent["from_session"] == sender["id"]
+                    and parent["kind"] in OPEN_KINDS
+                    and parent["acked_at"] is None
+                    and reply_to not in still_open
+                ):
+                    still_open.append(reply_to)
             if not resolved_thread:
                 resolved_thread = f"t-{_token_hex(4)}"
 
@@ -2804,6 +2820,8 @@ class AgentBus:
             }
             if target_warning:
                 msg["target_warning"] = target_warning
+            if still_open:
+                msg["still_open"] = still_open
             # Hooks ask where the agent is sure to read it; without them, ask here.
             if not sender["turn_managed"]:
                 reminder = self._reminder(conn, sender, now_ns)
@@ -3142,7 +3160,9 @@ class AgentBus:
             ).fetchone()
             if msg is None:
                 raise KeyError(f"message {message_id} not found")
-            if msg["to_session"] is not None and msg["to_session"] != me["id"]:
+            if me["id"] not in (msg["to_session"], msg["from_session"]) and (
+                msg["to_session"] is not None
+            ):
                 raise PermissionError(
                     f"message {message_id} is addressed to {msg['to_session']}, not {me['name']}"
                 )
@@ -3581,6 +3601,24 @@ class AgentBus:
 
         return self._run_write(_op)
 
+    @staticmethod
+    def _open_in_topics(conn, *kinds: str, author: str | None = None) -> list[dict]:
+        """Return topic messages of these kinds that are still waiting for an answer."""
+        marks = ",".join("?" * len(kinds))
+        rows = conn.execute(
+            f"""
+            SELECT m.id, m.kind, m.topic, m.created_at,
+                   (SELECT s.name FROM claims c JOIN sessions s ON s.id = c.session_id
+                    WHERE c.resource = 'request:' || m.id AND c.expires_at > ?) AS taken_by
+            FROM messages m
+            WHERE m.topic != '' AND m.acked_at IS NULL AND m.kind IN ({marks})
+              AND (? IS NULL OR m.from_session = ?)
+            ORDER BY m.id
+            """,
+            (_iso(), *kinds, author, author),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
     def open_requests_of(self, *, session_ref: str, limit: int = 3) -> list[int]:
         """Return the newest requests of a session that nobody has answered yet."""
 
@@ -3808,6 +3846,7 @@ class AgentBus:
             "peers": peers,
             "unread": unread,
             "has_more_unread": has_more,
+            "open_from_me": self._open_in_topics(conn, *OPEN_KINDS, author=me["id"]),
             "claims": claims,
             "notes": notes,
         }
@@ -4680,12 +4719,16 @@ def _print_messages(
 
 
 def _state_text(s: dict) -> str:
-    """Return a session's status with the request it waits for."""
-    return (
-        f"{s['status']} (waits for #{s['blocked_on']})"
-        if s["blocked_on"]
-        else s["status"]
-    )
+    """Return a session's status with the request it waits for.
+
+    Waiting for another agent's answer is routine; "blocked" is left for what
+    somebody outside the bus has to clear.
+    """
+    if not s["blocked_on"]:
+        return s["status"]
+    if s["status"] == "blocked":
+        return f"waiting for #{s['blocked_on']}"
+    return f"{s['status']} (waits for #{s['blocked_on']})"
 
 
 def _summary_is_old(s: dict) -> bool:
@@ -4766,10 +4809,11 @@ def _print_sync(
         topics = f" | {' '.join(own)}" if own else ""
         role = f" | {p['role']}" if p.get("role") else ""
         rest = f"{topics}{role}"
-        # A peer turns active and idle with every turn; only being stuck is news.
+        # A peer turns active and idle with every turn, and waits for answers all
+        # day; only being stuck is news.
         stuck = "limited" if p["status"] == "limited" else ""
-        if p["blocked_at"]:
-            stuck += f"blocked {p['blocked_on']}"
+        if p["blocked_at"] and not p["blocked_on"]:
+            stuck += "blocked"
         age = _age_str(p["heartbeat_at"], now_s)
         sections["peers"][p["name"]] = (
             f"{stuck}{rest} — {p['summary']}",
@@ -4792,7 +4836,15 @@ def _print_sync(
     )
     if full:
         old = {}
-    if not (unread or old or any(sections.values())):
+    # Repeated at every sync: only its author knows that one is settled.
+    waiting = [m for m in snap["open_from_me"] if not m["taken_by"]]
+    if waiting:
+        print("open from you, nobody on it:")
+        for m in waiting:
+            age = _age_str(m["created_at"], now_s)
+            print(f"  #{m['id']} {m['kind']} in #{m['topic']} {age}")
+        print(f"  {_settled_text(me['name'], [m['id'] for m in waiting])}")
+    if not (unread or old or waiting or any(sections.values())):
         if not show_ok:
             print("empty")
         return
@@ -4822,6 +4874,18 @@ def _print_sync(
             viewer_name=me["name"],
             has_more=bool(snap.get("has_more_unread")),
         )
+
+
+def _names_message(text: str, message_id: int) -> bool:
+    """Return whether a text mentions ``#<message_id>``."""
+    tail = text.split(f"#{message_id}")[1:]
+    return any(not after[:1].isdigit() for after in tail)
+
+
+def _settled_text(name: str, ids: list[int]) -> str:
+    """Say how to close items that were settled without an answer to them."""
+    which = ids[0] if len(ids) == 1 else "<id>"
+    return f"If settled: agent-bus ack --as {name} {which}"
 
 
 def _print_topics(rows: list[dict]) -> None:
@@ -4980,7 +5044,9 @@ def build_parser():
     wt.add_argument("--poll", type=float, default=0.25)
     wt.add_argument("--no-mark-read", action="store_true")
 
-    ac = sub.add_parser("ack", help="Acknowledge a message")
+    ac = sub.add_parser(
+        "ack", help="Close a request or blocker that is settled without a reply"
+    )
     ac.add_argument("--as", dest="me", default=None)
     ac.add_argument("message_id", type=int)
 
@@ -5999,6 +6065,11 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     w_sfx = f" (warn: {warn})" if warn else ""
                     print(f"sent #{msg['id']} [{msg['thread_id']}]{w_sfx}")
+                    if msg.get("still_open"):
+                        ids = ", ".join(f"#{i}" for i in msg["still_open"])
+                        print(
+                            f"Still open: {ids}. {_settled_text(msg['from_name'], msg['still_open'])}"
+                        )
                 return 0
 
             if args.cmd == "inbox":

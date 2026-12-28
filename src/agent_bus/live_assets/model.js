@@ -159,14 +159,14 @@ export class Model {
     }
   }
 
-  /** "limited", "blocked", "working", "idle", "left" or "silent". */
+  /** "limited", "blocked", "waiting" (for an answer), "working", "idle", "left" or "silent". */
   stateOf(agent, now = Date.now()) {
     if (agent.status === "done") return "left";
     if (this.isPast(agent, now)) return "silent";
     if (agent.status === "active") {
       return agent.alive === false || now - agent.seenAt > QUIET_AFTER_MS ? "idle" : "working";
     }
-    return agent.status;
+    return agent.status === "blocked" && agent.blocked_on ? "waiting" : agent.status;
   }
 
   /** Name of the agent working on a request, or "" while nobody has taken it. */
