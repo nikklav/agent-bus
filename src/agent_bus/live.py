@@ -33,6 +33,7 @@ _PORT_ATTEMPTS = 20
 _POLL_SECONDS = 0.1
 # Agent and claim tables are re-read less often than new messages under load.
 _ROSTER_SECONDS = 0.5
+_LIVENESS_SECONDS = 2.0
 _KEEPALIVE_SECONDS = 15.0
 _READ_BUSY_SECONDS = 0.25
 _HISTORY = 500
@@ -72,6 +73,93 @@ _MESSAGE_COLUMNS = (
 )
 
 
+def _local_host_identity() -> tuple[str, str]:
+    """Return ``(host_prefix, boot_or_ns_id)`` matching ``_hook_core.host_identity``."""
+    if sys.platform == "win32":
+        return "", ""
+    import socket
+
+    try:
+        host = socket.gethostname().replace("|", "_")
+    except OSError:
+        return "", ""
+    if not host:
+        return "", ""
+    prefix = f"{sys.platform}:{host}"
+    boot = ""
+    if sys.platform == "darwin":
+        try:
+            import ctypes
+            import ctypes.util
+            import struct
+
+            lib = ctypes.util.find_library("c")
+            if lib:
+                libc = ctypes.CDLL(lib)
+                buf = ctypes.create_string_buffer(16)
+                size = ctypes.c_size_t(16)
+                if (
+                    libc.sysctlbyname(
+                        b"kern.boottime", buf, ctypes.byref(size), None, 0
+                    )
+                    == 0
+                ):
+                    sec = struct.unpack("q", buf.raw[:8])[0]
+                    if sec > 0:
+                        boot = str(sec)
+        except Exception:
+            pass
+    elif sys.platform.startswith("linux"):
+        parts: list[str] = []
+        try:
+            with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as fh:
+                b = fh.read().strip()
+            if b:
+                parts.append(b)
+        except OSError:
+            pass
+        try:
+            ns = os.readlink("/proc/1/ns/pid")
+            if ns:
+                parts.append(ns)
+        except OSError:
+            pass
+        boot = "/".join(parts).replace("|", "_")
+    return prefix, boot
+
+
+_LOCAL_HOST_PREFIX, _LOCAL_BOOT_ID = _local_host_identity()
+
+
+def _pid_alive(host_pid: str) -> bool | None:
+    """Return whether ``host_pid`` is alive on this OS/namespace, or None if remote/unknown."""
+    if not host_pid or not _LOCAL_HOST_PREFIX:
+        return None
+    parts = host_pid.split("|", 2)
+    if len(parts) != 3:
+        return None
+    prefix, boot, pid_s = parts
+    if prefix != _LOCAL_HOST_PREFIX:
+        return None
+    if _LOCAL_BOOT_ID and boot and boot != _LOCAL_BOOT_ID:
+        return False
+    try:
+        pid = int(pid_s)
+    except ValueError:
+        return None
+    if pid <= 1:
+        return None
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+
+
 def _encode_event(name: str, data: dict) -> bytes:
     body = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     return f"event: {name}\ndata: {body}\n\n".encode("utf-8", "replace")
@@ -102,9 +190,12 @@ class LiveFeed:
         self._messages_dirty = True
         self._roster_dirty = True
         self._roster_at = 0.0
+        self._liveness_at = 0.0
+        self._has_turn_cols = False
         self._last_id = 0
         self._messages: list[dict] = []
         self._agents: dict[str, dict] = {}
+        self._host_pids: dict[str, str] = {}
         self._claims: list[dict] = []
         self._topics: list[dict] = []
         self._worktrees: list[dict] = []
@@ -211,20 +302,33 @@ class LiveFeed:
 
     def _read_roster(self) -> dict:
         """Re-read agents, claims, topics and worktrees, returning only what differs."""
+        if not self._has_turn_cols:
+            cols = {r["name"] for r in self._select("PRAGMA table_info(sessions)")}
+            self._has_turn_cols = {"turn_managed", "host_pid"} <= cols
+        turn_cols = (
+            "turn_managed, host_pid"
+            if self._has_turn_cols
+            else "0 AS turn_managed, '' AS host_pid"
+        )
         agents = {
             row["id"]: row
             for row in self._select(
                 "SELECT id, name, provider, model, role, cwd, branch, status, summary, "
-                "created_at, heartbeat_at FROM sessions "
+                f"created_at, heartbeat_at, {turn_cols} FROM sessions "
                 "ORDER BY heartbeat_at DESC LIMIT ?",
                 (_MAX_AGENTS,),
             )
         }
         worktrees = _git_worktrees(self.bus_dir)
         roots = [w["path"] for w in worktrees]
-        for row in agents.values():
+        host_pids: dict[str, str] = {}
+        for agent_id, row in agents.items():
             row["topics"] = []
             row["worktree"] = _worktree_of(roots, row.pop("cwd"))
+            row["turn_managed"] = bool(row.get("turn_managed"))
+            raw_pid = row.pop("host_pid", "") or ""
+            host_pids[agent_id] = raw_pid
+            row["alive"] = _pid_alive(raw_pid)
         for sub in self._select("SELECT session_id, topic FROM subscriptions"):
             if sub["session_id"] in agents:
                 agents[sub["session_id"]]["topics"].append(sub["topic"])
@@ -263,12 +367,37 @@ class LiveFeed:
         if worktrees != self._worktrees:
             changes["worktrees"] = worktrees
         self._agents = agents
+        self._host_pids = host_pids
         self._claims = claims
         self._topics = topics
         self._worktrees = worktrees
         self._roster_dirty = False
-        self._roster_at = time.monotonic()
+        now = time.monotonic()
+        self._roster_at = now
+        self._liveness_at = now
         return changes
+
+    def _liveness_event(self) -> tuple[str, dict] | None:
+        """Detect local active sessions whose host process exited without writing to bus.db."""
+        if (
+            self._state != "ready"
+            or not self._host_pids
+            or time.monotonic() - self._liveness_at < _LIVENESS_SECONDS
+        ):
+            return None
+        self._liveness_at = time.monotonic()
+        changed = []
+        for agent_id, raw_pid in self._host_pids.items():
+            if not raw_pid:
+                continue
+            row = self._agents.get(agent_id)
+            if row is None or row["status"] != "active":
+                continue
+            alive = _pid_alive(raw_pid)
+            if alive != row.get("alive"):
+                row["alive"] = alive
+                changed.append(row)
+        return ("changes", {"agents": changed}) if changed else None
 
     def _refresh(self) -> tuple[str, dict] | None:
         """Read whatever changed; return the event that describes it, if any."""
@@ -286,7 +415,7 @@ class LiveFeed:
             if sig != self._sig:
                 self._messages_dirty = self._roster_dirty = True
             if not (self._messages_dirty or self._roster_dirty):
-                return None
+                return self._liveness_event()
 
             stranger = False
             if self._messages_dirty:

@@ -56,6 +56,8 @@ const clock = (ms) => (ms ? (ms >= today ? timeOnly : dayAndTime).format(ms) : "
 const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
 const badge = (kind) => h("span", { className: "badge", data: { kind }, title: kind }, KINDS[kind]);
 const stateName = (state) => (state === "limited" ? "at a usage limit" : state);
+const stateLabel = (agent) =>
+  agent.status === "active" && agent.alive === false ? "idle (process exited)" : stateName(agent.state);
 const jobsOf = (agent) => model.jobs.filter((job) => job.agent === agent.id);
 const stopClass = (agent) =>
   `stop ${agent.past ? "past" : agent.state === "working" && jobsOf(agent).length ? "taken" : agent.state}`;
@@ -177,7 +179,7 @@ function messageRow(row, message) {
 /** An agent's state, with the topics it took requests from. */
 function doing(agent) {
   const topics = [...new Set(jobsOf(agent).map((job) => `#${job.topic}`))].join(", ");
-  const state = stateName(agent.state);
+  const state = stateLabel(agent);
   if (!topics) return state;
   return agent.state === "working" ? `working on ${topics}` : `${state} with ${topics} unfinished`;
 }
@@ -348,10 +350,11 @@ function showFocus() {
     other === "topic" ? link("topic", job.topic, `#${job.topic}`) : link("agent", job.agent, model.nameOf(job.agent)),
     open(job.id, job.title), h("span", { className: "soft" }, lasting(job.since)));
   if (agent) {
+    const label = stateLabel(agent);
     box.replaceChildren(
       h("div", { className: "split" }, h("h2", {}, agent.name), clear),
       h("p", { className: "soft" }, `${[agent.provider, agent.model].filter(Boolean).join(", ")}. ${
-        stateName(agent.state)[0].toUpperCase()}${stateName(agent.state).slice(1)}, seen ${ago(agent.seenAt)}.`),
+        label[0].toUpperCase()}${label.slice(1)}, seen ${ago(agent.seenAt)}.`),
       ...jobs.map((job) => jobLine(job, "topic")),
       agent.role ? h("p", { dir: "auto" }, agent.role) : "",
       agent.summary ? h("p", { dir: "auto" }, agent.summary) : "",
@@ -480,7 +483,7 @@ function showTooltip(target, node) {
   const waiting = agent ? [] : model.topics.get(target.id)?.waiting ?? [];
   const line = (...parts) => h("div", { dir: "auto" }, parts.filter(Boolean).join(", "));
   tip.replaceChildren(...(agent
-    ? [h("strong", {}, agent.name), `${agent.model || agent.provider}, ${stateName(agent.state)}, seen ${ago(agent.seenAt)}`,
+    ? [h("strong", {}, agent.name), `${agent.model || agent.provider}, ${stateLabel(agent)}, seen ${ago(agent.seenAt)}`,
       ...jobs.slice(0, 4).map((job) => line(`#${job.topic}: ${short(job.title) || `request ${job.id}`}`, lasting(job.since))),
       agent.summary ? h("div", { dir: "auto" }, agent.summary.slice(0, 160)) : ""]
     : [h("strong", {}, `#${target.id}`), node.members.length ? plural(node.members.length, "subscriber") : "Nobody here receives it",
@@ -632,8 +635,8 @@ function connect() {
   });
   source.addEventListener("changes", (event) => {
     const changes = JSON.parse(event.data);
-    const { added, finished } = model.apply(changes);
-    if (changes.agents || changes.removed || changes.claims || changes.topics) refreshMap();
+    const { added, finished, woken } = model.apply(changes);
+    if (changes.agents || changes.removed || changes.claims || changes.topics || woken) refreshMap();
     const shown = mutedKinds.size ? added.filter((m) => !mutedKinds.has(m.kind)) : added;
     bringBack(shown, VISIT_MS);
     map.run(shown);

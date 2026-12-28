@@ -337,3 +337,107 @@ def test_bus_from_before_topic_rules_still_shows(bus_dir, open_tab):
         conn.execute("DROP TABLE topics")
     _, snapshot = open_tab().next()
     assert (snapshot["state"], snapshot["topics"]) == ("ready", [])
+
+
+def test_live_reports_turn_managed_and_detects_exited_process(
+    bus_dir, server, open_tab, monkeypatch
+):
+    if sys.platform == "win32":
+        pytest.skip("POSIX PID liveness checks are skipped on Windows")
+    monkeypatch.setattr(live, "_LIVENESS_SECONDS", 0.05)
+    bus = AgentBus(bus_dir)
+    bus.register(name="plain", provider="windsurf")
+    bus.register(name="worker", provider="claude-code")
+    bus.register(name="remote", provider="claude-code")
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        local_pid = f"{live._LOCAL_HOST_PREFIX}|{live._LOCAL_BOOT_ID}|{proc.pid}"
+        bus.set_turn(session_ref="worker", status="active", host_pid=local_pid)
+        bus.set_turn(
+            session_ref="remote",
+            status="active",
+            host_pid="linux:other-container|boot-x|999999",
+        )
+        tab = open_tab()
+        _, snapshot = tab.next()
+        by_name = {a["name"]: a for a in snapshot["agents"]}
+        assert "host_pid" not in by_name["worker"]
+        assert (by_name["plain"]["turn_managed"], by_name["plain"]["alive"]) == (
+            False,
+            None,
+        )
+        assert (by_name["worker"]["turn_managed"], by_name["worker"]["alive"]) == (
+            True,
+            True,
+        )
+        assert (by_name["remote"]["turn_managed"], by_name["remote"]["alive"]) == (
+            True,
+            None,
+        )
+
+        # Killing the host process flips alive -> False without touching bus.db.
+        proc.terminate()
+        proc.wait(timeout=5)
+        updated = tab.until("agents")["agents"]
+        worker = next(a for a in updated if a["name"] == "worker")
+        assert worker["alive"] is False
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def test_bus_from_v3_without_turn_columns_still_shows_and_migrates(bus_dir, open_tab):
+    Path(bus_dir).mkdir(parents=True)
+    with sqlite3.connect(Path(bus_dir) / "bus.db") as conn:
+        conn.executescript(
+            """
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, provider TEXT NOT NULL,
+                model TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '',
+                cwd TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'active', summary TEXT NOT NULL DEFAULT '',
+                last_seen_msg_id INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL, heartbeat_at TEXT NOT NULL
+            );
+            CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL,
+                topic TEXT NOT NULL DEFAULT '', reply_to INTEGER,
+                from_session TEXT NOT NULL, to_session TEXT,
+                kind TEXT NOT NULL DEFAULT 'note', subject TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL, refs_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL, acked_at TEXT
+            );
+            CREATE TABLE subscriptions (
+                session_id TEXT NOT NULL, topic TEXT NOT NULL, created_at TEXT NOT NULL,
+                PRIMARY KEY (session_id, topic)
+            );
+            CREATE TABLE claims (
+                resource TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '', claimed_at TEXT NOT NULL, expires_at TEXT NOT NULL
+            );
+            CREATE TABLE topics (
+                name TEXT PRIMARY KEY, purpose TEXT NOT NULL DEFAULT '',
+                deliver TEXT NOT NULL DEFAULT 'subscribers', post TEXT NOT NULL DEFAULT 'everyone',
+                max_chars INTEGER NOT NULL DEFAULT 0, updated_by TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO sessions VALUES (
+                's-1', 'a', 'codex', '', '', '', '', 'active', '', 0,
+                '2026-12-27T00:00:00.000000Z', '2026-12-27T00:00:00.000000Z'
+            );
+            PRAGMA user_version = 3;
+            """
+        )
+    tab = open_tab()
+    _, snapshot = tab.next()
+    assert snapshot["state"] == "ready"
+    assert (
+        snapshot["agents"][0]["turn_managed"],
+        snapshot["agents"][0]["alive"],
+    ) == (False, None)
+
+    # In-place v3 -> v4 migration on the same inode is picked up live.
+    AgentBus(bus_dir).set_turn(session_ref="a", status="active")
+    agents = tab.until("agents")["agents"]
+    assert agents[0]["turn_managed"] is True

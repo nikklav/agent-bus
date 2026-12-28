@@ -20,6 +20,8 @@ def _emit(obj: dict) -> int:
 
 
 _STATE = {"namespace": "codex", "env_dirs": ("PLUGIN_DATA", "CODEX_PLUGIN_DATA")}
+_SHELL_TOOLS = frozenset({"Bash", "shell", "exec_command", "shell_command"})
+_EDIT_TOOLS = frozenset({"Write", "Edit", "apply_patch"})
 
 
 def _tool_failed(payload: dict) -> bool:
@@ -48,6 +50,20 @@ def _record_turn(
         )
     except Exception:
         pass  # the status is a courtesy; unread messages still have to arrive
+
+
+def _touch_active(payload: dict, st_path: str | None, own_st_path: str | None) -> None:
+    try:
+        core.touch_active(
+            cwd=payload.get("cwd") or os.getcwd(),
+            st_path=st_path,
+            own_st_path=own_st_path,
+            cli_path=os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), "agent-bus"
+            ),
+        )
+    except Exception:
+        pass
 
 
 def main() -> int:
@@ -94,6 +110,15 @@ def main() -> int:
         if event == "UserPromptSubmit":
             if not borrowed:
                 _record_turn(payload, st_path, "active")
+                if not payload.get("agent_id"):
+                    core.record_model(
+                        payload.get("model"),
+                        effort=payload.get("effort") or payload.get("reasoning_effort"),
+                        transcript_path=payload.get("transcript_path"),
+                        cwd=cwd,
+                        st_path=st_path,
+                        cli_path=cli_path,
+                    )
             text = core.check_unread_text(
                 cwd=cwd,
                 workspace_paths=None,
@@ -112,51 +137,62 @@ def main() -> int:
             return 0
 
         if event == "PreToolUse":
-            targets = core.extract_target_paths(
-                payload.get("tool_input"),
-                tool_name=str(payload.get("tool_name") or ""),
-            )
-            conflicts = core.check_claim_conflicts(
-                targets,
-                cwd=cwd,
-                workspace_paths=None,
-                st_path=st_path,
-                cli_path=cli_path,
-            )
-            if conflicts:
-                reason = core.format_claim_conflict_reason(
-                    conflicts,
-                    action_hint=(
-                        "Coordinate via agent-bus (or wait for release / take over "
-                        "with `agent-bus claim --force`) before editing."
-                    ),
+            if borrowed:
+                _touch_active(payload, st_path, core.own_state_path(payload, **_STATE))
+            else:
+                _record_turn(payload, st_path, "active")
+            tool_name = str(payload.get("tool_name") or "")
+            if not tool_name or tool_name in _EDIT_TOOLS:
+                targets = core.extract_target_paths(
+                    payload.get("tool_input"),
+                    tool_name=tool_name,
                 )
-                return _emit(
-                    {
-                        "hookSpecificOutput": {
-                            "hookEventName": "PreToolUse",
-                            "permissionDecision": "deny",
-                            "permissionDecisionReason": reason,
+                conflicts = core.check_claim_conflicts(
+                    targets,
+                    cwd=cwd,
+                    workspace_paths=None,
+                    st_path=st_path,
+                    cli_path=cli_path,
+                )
+                if conflicts:
+                    reason = core.format_claim_conflict_reason(
+                        conflicts,
+                        action_hint=(
+                            "Coordinate via agent-bus (or wait for release / take over "
+                            "with `agent-bus claim --force`) before editing."
+                        ),
+                    )
+                    return _emit(
+                        {
+                            "hookSpecificOutput": {
+                                "hookEventName": "PreToolUse",
+                                "permissionDecision": "deny",
+                                "permissionDecisionReason": reason,
+                            }
                         }
-                    }
-                )
+                    )
             return 0
 
         if event == "PostToolUse":
-            if not _tool_failed(payload):
+            tool_name = str(payload.get("tool_name") or "")
+            is_shell = not tool_name or tool_name in _SHELL_TOOLS
+            own_st_path = core.own_state_path(payload, **_STATE)
+            if is_shell and not _tool_failed(payload):
                 cmd = core.extract_command_string(payload.get("tool_input"))
                 core.record_post_tool_actions(
                     cmd,
                     cwd=cwd,
                     workspace_paths=None,
-                    st_path=core.own_state_path(payload, **_STATE),
+                    st_path=own_st_path,
                     hints=not payload.get("agent_id"),
                 )
                 st_path, borrowed = core.acting_state_path(payload, **_STATE)
-            if not borrowed:
-                _record_turn(payload, st_path, "active")
+            if borrowed:
+                _touch_active(payload, st_path, own_st_path)
+                return 0
+            _record_turn(payload, st_path, "active")
             # The payload's transcript is the session's, not a subagent's.
-            if not payload.get("agent_id"):
+            if is_shell and not payload.get("agent_id"):
                 core.record_model(
                     payload.get("model"),
                     effort=payload.get("effort") or payload.get("reasoning_effort"),

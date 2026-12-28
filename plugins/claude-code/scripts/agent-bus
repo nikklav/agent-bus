@@ -50,7 +50,7 @@ DEFAULT_CLAIM_TTL = 1800
 STALE_WARN_SECONDS = 7200
 QUIET_WARN_SECONDS = 1800
 BUSY_RETRIES = 25
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 HEARTBEAT_SKIP_SECONDS = 30.0
 # A waiting session stays listed as a live peer (sessions go stale after 2 h).
 WAIT_HEARTBEAT_SECONDS = 900.0
@@ -169,7 +169,9 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         summary TEXT NOT NULL DEFAULT '',
         last_seen_msg_id INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
-        heartbeat_at TEXT NOT NULL
+        heartbeat_at TEXT NOT NULL,
+        turn_managed INTEGER NOT NULL DEFAULT 0,
+        host_pid TEXT NOT NULL DEFAULT ''
     )
     """,
     """
@@ -1752,6 +1754,19 @@ class AgentBus:
                     conn.execute(
                         "ALTER TABLE messages ADD COLUMN topic TEXT NOT NULL DEFAULT ''"
                     )
+                sess_cols = {
+                    r["name"]
+                    for r in conn.execute("PRAGMA table_info(sessions)").fetchall()
+                }
+                if sess_cols:
+                    if "turn_managed" not in sess_cols:
+                        conn.execute(
+                            "ALTER TABLE sessions ADD COLUMN turn_managed INTEGER NOT NULL DEFAULT 0"
+                        )
+                    if "host_pid" not in sess_cols:
+                        conn.execute(
+                            "ALTER TABLE sessions ADD COLUMN host_pid TEXT NOT NULL DEFAULT ''"
+                        )
                 for stmt in SCHEMA_STATEMENTS:
                     conn.execute(stmt)
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -1901,11 +1916,16 @@ class AgentBus:
             sid = existing["id"]
             if explicit_sid is not None and explicit_sid != sid:
                 raise ValueError(f"session name {name!r} already belongs to id {sid!r}")
+            reset_turn = (
+                existing["status"] == "done" or provider != existing["provider"]
+            )
             conn.execute(
                 """
                 UPDATE sessions
                 SET provider = ?, model = ?, role = ?, cwd = ?, branch = ?,
-                    status = 'active', summary = ?, heartbeat_at = ?
+                    status = 'active', summary = ?, heartbeat_at = ?,
+                    turn_managed = CASE WHEN ? THEN 0 ELSE turn_managed END,
+                    host_pid = CASE WHEN ? THEN '' ELSE host_pid END
                 WHERE id = ?
                 """,
                 (
@@ -1916,6 +1936,8 @@ class AgentBus:
                     branch,
                     summary.strip(),
                     now,
+                    1 if reset_turn else 0,
+                    1 if reset_turn else 0,
                     sid,
                 ),
             )
@@ -2348,7 +2370,14 @@ class AgentBus:
             )
         )
 
-    def set_turn(self, *, session_ref: str, status: str, reason: str = "") -> None:
+    def set_turn(
+        self,
+        *,
+        session_ref: str,
+        status: str,
+        reason: str = "",
+        host_pid: str | None = None,
+    ) -> None:
         """Record what an app's hooks report: a turn runs ("active"), it ended
         ("idle"), or it ended because the usage limit is reached ("limited").
 
@@ -2358,24 +2387,36 @@ class AgentBus:
 
         def _op(conn) -> None:
             row = conn.execute(
-                "SELECT status, summary FROM sessions WHERE name = ? AND status != 'done'",
+                "SELECT status, summary, host_pid FROM sessions WHERE name = ? AND status != 'done'",
                 (session_ref,),
             ).fetchone()
             if row is None:
                 return
             old, summary, new = row["status"], row["summary"], status
-            if old == "limited" and status != "idle":
+            if old == "limited" and status != "idle" and LIMIT_SEPARATOR in summary:
                 summary = summary.partition(LIMIT_SEPARATOR)[2]
             if status == "limited":
                 summary = f"{reason}{LIMIT_SEPARATOR}{summary}"
             elif old == "blocked" or (old == "limited" and status == "idle"):
                 new = old
+            next_pid = row["host_pid"] if host_pid is None else host_pid
             conn.execute(
-                "UPDATE sessions SET status = ?, summary = ?, heartbeat_at = ? WHERE name = ?",
-                (new, summary, _iso(), session_ref),
+                "UPDATE sessions SET status = ?, summary = ?, heartbeat_at = ?, "
+                "turn_managed = 1, host_pid = ? WHERE name = ?",
+                (new, summary, _iso(), next_pid, session_ref),
             )
 
         self._run_write(_op)
+
+    def touch_active(self, *, session_ref: str) -> None:
+        """Refresh heartbeat_at while a session is already active, without changing status."""
+        self._run_write(
+            lambda conn: conn.execute(
+                "UPDATE sessions SET heartbeat_at = ?, turn_managed = 1 "
+                "WHERE name = ? AND status = 'active'",
+                (_iso(), session_ref),
+            )
+        )
 
     def list_worktrees(self) -> list[dict]:
         """Return the repo's git worktrees with the live sessions working in each."""
@@ -2434,7 +2475,8 @@ class AgentBus:
             row = self._resolve_session(conn, session_ref)
             new_summary = summary.strip() if summary is not None else row["summary"]
             conn.execute(
-                "UPDATE sessions SET status = 'done', summary = ?, heartbeat_at = ? WHERE id = ?",
+                "UPDATE sessions SET status = 'done', summary = ?, heartbeat_at = ?, "
+                "turn_managed = 0, host_pid = '' WHERE id = ?",
                 (new_summary, now, row["id"]),
             )
             released = conn.execute(
@@ -3944,6 +3986,8 @@ _MCP_DROP_KEYS = frozenset(
         "to_session",
         "from_provider",
         "to_provider",
+        "turn_managed",
+        "host_pid",
     }
 )
 # Container and payload keys that must stay present even when empty ([] or "").

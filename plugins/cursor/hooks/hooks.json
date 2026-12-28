@@ -10,14 +10,13 @@
     "preToolUse": [
       {
         "command": "python3 -BS ./scripts/hook.py",
-        "matcher": "Write|Edit|MultiEdit|StrReplace|write_file|edit_file",
+        "matcher": "Bash|Shell|Terminal|run_terminal_cmd|Write|Edit|MultiEdit|StrReplace|write_file|edit_file",
         "timeout": 5
       }
     ],
     "postToolUse": [
       {
         "command": "python3 -BS ./scripts/hook.py",
-        "matcher": "Bash|Shell|Terminal|run_terminal_cmd",
         "timeout": 5
       }
     ],

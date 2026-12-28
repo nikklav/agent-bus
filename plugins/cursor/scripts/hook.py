@@ -19,6 +19,12 @@ def _emit(obj: dict) -> int:
     return 0
 
 
+_SHELL_TOOLS = frozenset({"Bash", "Shell", "Terminal", "run_terminal_cmd"})
+_EDIT_TOOLS = frozenset(
+    {"Write", "Edit", "MultiEdit", "StrReplace", "write_file", "edit_file"}
+)
+
+
 def _state_path(payload: dict) -> str | None:
     sid = payload.get("conversation_id") or payload.get("session_id")
     return core.state_path_for(
@@ -75,34 +81,39 @@ def main() -> int:
             return _emit({})
 
         if event == "preToolUse":
-            targets = core.extract_target_paths(
-                payload.get("tool_input"),
-                tool_name=str(payload.get("tool_name") or ""),
-            )
-            conflicts = core.check_claim_conflicts(
-                targets,
-                cwd=cwd,
-                workspace_paths=roots,
-                st_path=_state_path(payload),
-                cli_path=cli_path,
-            )
-            if conflicts:
-                reason = core.format_claim_conflict_reason(
-                    conflicts,
-                    action_hint="Coordinate via agent-bus or confirm to edit anyway.",
+            _record_turn(payload, "active")
+            tool_name = str(payload.get("tool_name") or "")
+            if not tool_name or tool_name in _EDIT_TOOLS:
+                targets = core.extract_target_paths(
+                    payload.get("tool_input"),
+                    tool_name=tool_name,
                 )
-                return _emit(
-                    {
-                        "permission": "ask",
-                        "user_message": reason,
-                        "agent_message": reason,
-                    }
+                conflicts = core.check_claim_conflicts(
+                    targets,
+                    cwd=cwd,
+                    workspace_paths=roots,
+                    st_path=_state_path(payload),
+                    cli_path=cli_path,
                 )
+                if conflicts:
+                    reason = core.format_claim_conflict_reason(
+                        conflicts,
+                        action_hint="Coordinate via agent-bus or confirm to edit anyway.",
+                    )
+                    return _emit(
+                        {
+                            "permission": "ask",
+                            "user_message": reason,
+                            "agent_message": reason,
+                        }
+                    )
             return _emit({})
 
         if event == "postToolUse":
             st_path = _state_path(payload)
-            if not payload.get("error"):
+            tool_name = str(payload.get("tool_name") or "")
+            is_shell = not tool_name or tool_name in _SHELL_TOOLS
+            if is_shell and not payload.get("error"):
                 cmd = core.extract_command_string(payload.get("tool_input"))
                 core.record_post_tool_actions(
                     cmd,
@@ -111,23 +122,24 @@ def main() -> int:
                     st_path=st_path,
                 )
             _record_turn(payload, "active")
-            core.record_model(
-                payload.get("model"),
-                effort=payload.get("effort") or payload.get("reasoning_effort"),
-                transcript_path=payload.get("transcript_path"),
-                cwd=cwd,
-                workspace_paths=roots,
-                st_path=st_path,
-                cli_path=cli_path,
-            )
-            text = core.check_unread_text(
-                cwd=cwd,
-                workspace_paths=roots,
-                st_path=st_path,
-                cli_path=cli_path,
-            )
-            if text:
-                return _emit({"additional_context": text})
+            if is_shell:
+                core.record_model(
+                    payload.get("model"),
+                    effort=payload.get("effort") or payload.get("reasoning_effort"),
+                    transcript_path=payload.get("transcript_path"),
+                    cwd=cwd,
+                    workspace_paths=roots,
+                    st_path=st_path,
+                    cli_path=cli_path,
+                )
+                text = core.check_unread_text(
+                    cwd=cwd,
+                    workspace_paths=roots,
+                    st_path=st_path,
+                    cli_path=cli_path,
+                )
+                if text:
+                    return _emit({"additional_context": text})
             return _emit({})
 
         return _emit({})
