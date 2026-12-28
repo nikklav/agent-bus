@@ -20,6 +20,7 @@ export class Model {
   reset() {
     this.state = "connecting";
     this.project = "";
+    this.version = "";
     this.agents = new Map();
     this.claims = [];
     this.jobs = []; // requests in progress: {id, agent, topic, since, title}
@@ -35,6 +36,7 @@ export class Model {
     this.bus = snapshot.bus;
     this.state = snapshot.state;
     this.project = snapshot.project;
+    this.version = snapshot.version;
     this.agents = new Map();
     snapshot.agents.forEach((agent) => this.#putAgent(agent));
     this.#setClaims(snapshot.claims);

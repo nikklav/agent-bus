@@ -26,7 +26,13 @@ from pathlib import Path
 from socketserver import TCPServer
 from urllib.parse import parse_qs, urlsplit
 
-from .cli import OPEN_KINDS, _git_worktrees, _summary_is_old, _worktree_of
+from .cli import (
+    OPEN_KINDS,
+    __version__,
+    _git_worktrees,
+    _summary_is_old,
+    _worktree_of,
+)
 
 DEFAULT_PORT = 8377
 _PORT_ATTEMPTS = 20
@@ -455,6 +461,7 @@ class LiveFeed:
 
     def _snapshot(self) -> dict:
         return {
+            "version": __version__,
             "state": self._state,
             "bus": f"{self.db_path}:{self._ino}",
             "project": os.path.basename(os.path.dirname(self.bus_dir)),
