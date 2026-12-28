@@ -52,13 +52,19 @@ export class Model {
     this.messages.forEach(prepare);
   }
 
-  /** Apply one incremental event; returns new messages and the jobs it finished. */
+  /** Apply one incremental event; returns new messages, finished jobs, and wake-ups. */
   apply(changes) {
     const jobs = this.jobs;
+    let woken = false;
     changes.agents?.forEach((agent) => this.#putAgent(agent));
     changes.seen?.forEach(([id, at]) => {
       const agent = this.agents.get(id);
-      if (agent) agent.seenAt = Date.parse(at);
+      if (!agent) return;
+      const wasPast = agent.past, wasState = agent.state;
+      agent.seenAt = Date.parse(at);
+      if (wasPast !== undefined && (this.isPast(agent) !== wasPast || this.stateOf(agent) !== wasState)) {
+        woken = true;
+      }
     });
     changes.removed?.forEach((id) => this.agents.delete(id));
     if (changes.claims) this.#setClaims(changes.claims);
@@ -76,14 +82,20 @@ export class Model {
       prepare(message);
       this.messages.push(message);
       const sender = this.agents.get(message.from_session);
-      if (sender) sender.seenAt = Math.max(sender.seenAt, message.at);
+      if (sender) {
+        const wasPast = sender.past, wasState = sender.state;
+        sender.seenAt = Math.max(sender.seenAt, message.at);
+        if (wasPast !== undefined && (this.isPast(sender) !== wasPast || this.stateOf(sender) !== wasState)) {
+          woken = true;
+        }
+      }
     }
     // Trim in chunks so a sustained burst does not shift the array every batch.
     if (this.messages.length > MAX_MESSAGES * 1.1) {
       this.messages = this.messages.slice(-MAX_MESSAGES);
       this.hasOlder = true;
     }
-    return { added, finished: jobs.filter((job) => acked.has(job.id)) };
+    return { added, finished: jobs.filter((job) => acked.has(job.id)), woken };
   }
 
   addOlder({ messages, more }) {
@@ -148,7 +160,10 @@ export class Model {
   stateOf(agent, now = Date.now()) {
     if (agent.status === "done") return "left";
     if (this.isPast(agent, now)) return "silent";
-    if (agent.status === "active") return now - agent.seenAt > QUIET_AFTER_MS ? "idle" : "working";
+    if (agent.status === "active") {
+      if (agent.alive === false) return "idle";
+      return !agent.turn_managed && now - agent.seenAt > QUIET_AFTER_MS ? "idle" : "working";
+    }
     return agent.status;
   }
 

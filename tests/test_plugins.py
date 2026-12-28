@@ -94,6 +94,8 @@ def test_manifests_and_marketplaces_are_valid() -> None:
         "UserPromptSubmit",
         "PreToolUse",
         "PostToolUse",
+        "PostToolUseFailure",
+        "SubagentStart",
         "Stop",
         "SubagentStop",
         "StopFailure",
@@ -1389,6 +1391,194 @@ def test_claude_stays_active_while_its_subagents_run(tmp_path: Path) -> None:
         }
         _run_hook(hook, payload, cwd=tmp_path, env_extra=env)
         assert bus.list_sessions()[0]["status"] == expected
+
+
+@pytest.mark.parametrize(
+    ("client", "pre", "post", "end", "long_tool", "read_tool"),
+    [
+        ("claude-code", "PreToolUse", "PostToolUse", "Stop", "Bash", "Read"),
+        ("codex", "PreToolUse", "PostToolUse", "Stop", "exec_command", "read_file"),
+        ("cursor", "preToolUse", "postToolUse", "stop", "Bash", "Read"),
+        (
+            "antigravity",
+            "PreToolUse",
+            "PostToolUse",
+            "Stop",
+            "run_command",
+            "run_command",
+        ),
+    ],
+)
+def test_non_shell_and_pre_tool_hooks_track_turns_and_host_pid(
+    tmp_path: Path,
+    client: str,
+    pre: str,
+    post: str,
+    end: str,
+    long_tool: str,
+    read_tool: str,
+) -> None:
+    repo, data = tmp_path / "repo", tmp_path / "data"
+    (repo / ".git").mkdir(parents=True)
+    data.mkdir()
+    hook = PLUGINS_DIR / client / "scripts" / "hook.py"
+    env = {
+        "CLAUDE_PLUGIN_DATA": str(data),
+        "PLUGIN_DATA": str(data),
+        "CURSOR_PLUGIN_DATA": str(data),
+        "XDG_STATE_HOME": str(data),
+        "HOME": str(tmp_path),
+    }
+    bus = AgentBus(str(repo / ".agent-bus"))
+    bus.register(name="peer", provider="codex")
+    bus.claim(session_ref="peer", resource="src/locked.py")
+    bus.register(name="me", provider=client)
+
+    def fire(event: str, **extra: object) -> dict:
+        payload = {
+            **{"session_id": "s1", "conversation_id": "s1", "conversationId": "s1"},
+            **{"hook_event_name": event, "hookEventName": event, "cwd": str(repo)},
+            **{"workspace_roots": [str(repo)], "workspacePaths": [str(repo)]},
+            **extra,
+        }
+        out = _run_hook(hook, payload, cwd=repo, env_extra=env)
+        return json.loads(out.stdout or "{}")
+
+    def me_row() -> dict:
+        return next(s for s in bus.list_sessions() if s["name"] == "me")
+
+    reg_cmd = f"agent-bus register --name me --provider {client}"
+    fire(
+        post,
+        tool_name="Bash" if client != "antigravity" else "run_command",
+        tool_input={"command": reg_cmd},
+        toolCall={"name": "run_command", "args": {"CommandLine": reg_cmd}},
+    )
+    # 1st hook records ppid without publishing host_pid; 2nd hook verifies & publishes it.
+    assert me_row()["turn_managed"] == 1
+    assert me_row()["host_pid"] == ""
+
+    fire(end)
+    assert me_row()["status"] == "idle"
+    if sys.platform != "win32":
+        assert me_row()["host_pid"].endswith(f"|{os.getpid()}")
+
+    # PreToolUse on a long tool flips idle -> active immediately without triggering claim checks.
+    pre_out = fire(
+        pre,
+        tool_name=long_tool,
+        tool_input={"command": "pytest", "file_path": str(repo / "src/locked.py")},
+        toolCall={
+            "name": long_tool,
+            "args": {
+                "CommandLine": "pytest",
+                "Path": str(repo / "src/locked.py"),
+            },
+        },
+    )
+    assert me_row()["status"] == "active"
+    assert "permissionDecision" not in pre_out.get("hookSpecificOutput", {})
+    assert pre_out.get("decision") in (None, "allow")
+
+    # Non-shell PostToolUse wakes an idle session (e.g. post-wait wakeup) without Bash.
+    fire(end)
+    assert me_row()["status"] == "idle"
+    bus.send(from_ref="peer", to_ref="me", body="ping during read")
+    read_out = fire(
+        post,
+        tool_name=read_tool,
+        tool_input={"file_path": str(repo / "README.md")},
+        toolCall={"name": read_tool, "args": {"CommandLine": "true"}},
+    )
+    assert me_row()["status"] == "active"
+    # Non-shell PostToolUse does not inject/consume unread messages (avoids parallel Read races).
+    if client != "antigravity":
+        assert read_out == {}
+        assert len(bus.inbox(session_ref="me", unread_only=True)) == 1
+
+
+def test_claude_failure_subagent_heartbeat_and_manual_status_cache(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    repo, data = tmp_path / "repo", tmp_path / "data"
+    (repo / ".git").mkdir(parents=True)
+    data.mkdir()
+    hook = PLUGINS_DIR / "claude-code" / "scripts" / "hook.py"
+    env = {"CLAUDE_PLUGIN_DATA": str(data), "HOME": str(tmp_path)}
+    bus = AgentBus(str(repo / ".agent-bus"))
+    bus.register(name="me", provider="claude-code")
+
+    def fire(event: str, **extra: object) -> str:
+        payload = {
+            "session_id": "s1",
+            "cwd": str(repo),
+            "hook_event_name": event,
+            **extra,
+        }
+        return _run_hook(hook, payload, cwd=repo, env_extra=env).stdout
+
+    def me_row() -> dict:
+        return bus.list_sessions()[0]
+
+    fire(
+        "PostToolUse",
+        tool_name="Bash",
+        tool_input={"command": "agent-bus register --name me --provider claude-code"},
+    )
+    # PostToolUseFailure wakes an idle session (e.g. failing Bash test run).
+    fire("Stop")
+    assert me_row()["status"] == "idle"
+    fire("PostToolUseFailure", tool_name="Bash", tool_input={"command": "pytest"})
+    assert me_row()["status"] == "active"
+
+    # Borrowed subagent refreshes parent heartbeat when parent is stale (>30s), never when idle.
+    state_files = list(data.glob(".agent_bus_state_*.json"))
+    assert len(state_files) == 1
+    st = json.loads(state_files[0].read_text(encoding="utf-8"))
+    st["turn"][3] -= 120  # backdate parent turn timestamp past 30s throttle
+    state_files[0].write_text(json.dumps(st), encoding="utf-8")
+    with sqlite3.connect(bus.db_path) as conn:
+        conn.execute(
+            "UPDATE sessions SET heartbeat_at = '2026-12-20T00:00:00.000000Z' WHERE name = 'me'"
+        )
+    fire(
+        "PostToolUse",
+        agent_id="sub-1",
+        tool_name="Read",
+        tool_input={"file_path": "a.py"},
+    )
+    assert me_row()["heartbeat_at"] > "2026-12-20T00:00:00.000000Z"
+    assert me_row()["status"] == "active"
+
+    # SubagentStart refreshes active parent too; Stop with busy subagent keeps active and refreshes.
+    st = json.loads(state_files[0].read_text(encoding="utf-8"))
+    st["turn"][3] -= 120
+    state_files[0].write_text(json.dumps(st), encoding="utf-8")
+    with sqlite3.connect(bus.db_path) as conn:
+        conn.execute(
+            "UPDATE sessions SET heartbeat_at = '2026-12-20T00:00:00.000000Z' WHERE name = 'me'"
+        )
+    fire(
+        "Stop",
+        background_tasks=[{"id": "1", "type": "subagent", "status": "running"}],
+    )
+    assert me_row()["status"] == "active"
+    assert me_row()["heartbeat_at"] > "2026-12-20T00:00:00.000000Z"
+
+    # Manual `agent-bus status --state active` after an idle turn clears stale turn cache so Stop works.
+    fire("Stop")
+    assert me_row()["status"] == "idle"
+    bus.update_status(session_ref="me", status="active")
+    fire(
+        "PostToolUse",
+        tool_name="Bash",
+        tool_input={"command": "agent-bus status --as me --state active"},
+    )
+    assert me_row()["status"] == "active"
+    fire("Stop")
+    assert me_row()["status"] == "idle"
 
 
 def test_install_plugin_all_auto_detect_codex_merge_and_cli(

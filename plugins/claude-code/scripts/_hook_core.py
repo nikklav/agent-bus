@@ -613,11 +613,14 @@ def extract_agent_bus_actions(
         elif subcmd == "leave":
             norm_as = as_val.strip().lower() if as_val and as_val.strip() else None
             actions.append(("leave", norm_as, bus_dir_ov, eff_cwd))
+        elif subcmd == "status":
+            norm_as = as_val.strip().lower() if as_val and as_val.strip() else None
+            actions.append(("status", norm_as, bus_dir_ov, eff_cwd))
         elif (
             as_val
             and as_val.strip()
             and subcmd
-            in ("sync", "send", "claim", "status", "note", "subscribe", "inbox", "wait")
+            in ("sync", "send", "claim", "note", "subscribe", "inbox", "wait")
         ):
             actions.append(("hint", as_val.strip().lower(), bus_dir_ov, eff_cwd))
 
@@ -736,9 +739,10 @@ def record_post_tool_actions(
             continue
         if action == "register" and handle:
             sessions[bus_dir] = {"handle": handle}
-            # Registering may have overwritten both.
+            # Registering may have overwritten model, turn state, and host_pid.
             state.pop("model", None)
             state.pop("turn", None)
+            state.pop("host_pid", None)
             changed = True
         elif action == "leave":
             cur = sessions.get(bus_dir)
@@ -749,6 +753,23 @@ def record_post_tool_actions(
             )
             if cur_handle and (not handle or cur_handle == handle):
                 sessions.pop(bus_dir, None)
+                state.pop("turn", None)
+                state.pop("host_pid", None)
+                changed = True
+        elif action == "status":
+            if hints and handle and bus_dir not in sessions:
+                sessions[bus_dir] = {"handle": handle}
+                changed = True
+            cur = sessions.get(bus_dir)
+            cur_handle = (
+                str(cur.get("handle", "")).strip().lower()
+                if isinstance(cur, dict)
+                else ""
+            )
+            if "turn" in state and (
+                not handle or not cur_handle or cur_handle == handle
+            ):
+                state.pop("turn", None)
                 changed = True
         elif action == "hint" and hints and handle and bus_dir not in sessions:
             sessions[bus_dir] = {"handle": handle}
@@ -902,7 +923,11 @@ def record_model(
     save_state(st_path, state)
 
 
-_TURN_REFRESH_SECONDS = 600
+_TURN_REFRESH_SECONDS = 30
+_TRANSIENT_SHELLS = frozenset(
+    {"sh", "dash", "bash", "zsh", "fish", "ash", "ksh", "mksh", "busybox", "env"}
+)
+_HOST_IDENTITY: tuple[str, str] | None = None
 _LIMIT_WORDS = (
     "usage limit",
     "session limit",
@@ -912,6 +937,136 @@ _LIMIT_WORDS = (
     "quota",
     "too many requests",
 )
+
+
+def host_identity() -> tuple[str, str]:
+    """Return ``(host_prefix, boot_or_ns_id)`` for same-OS PID liveness checks."""
+    global _HOST_IDENTITY
+    if _HOST_IDENTITY is not None:
+        return _HOST_IDENTITY
+    if sys.platform == "win32":
+        _HOST_IDENTITY = ("", "")
+        return _HOST_IDENTITY
+    import socket
+
+    try:
+        host = socket.gethostname().replace("|", "_")
+    except OSError:
+        host = ""
+    if not host:
+        _HOST_IDENTITY = ("", "")
+        return _HOST_IDENTITY
+    prefix = f"{sys.platform}:{host}"
+    boot = ""
+    if sys.platform == "darwin":
+        try:
+            import ctypes
+            import ctypes.util
+            import struct
+
+            lib = ctypes.util.find_library("c")
+            if lib:
+                libc = ctypes.CDLL(lib)
+                buf = ctypes.create_string_buffer(16)
+                size = ctypes.c_size_t(16)
+                if (
+                    libc.sysctlbyname(
+                        b"kern.boottime", buf, ctypes.byref(size), None, 0
+                    )
+                    == 0
+                ):
+                    sec = struct.unpack("q", buf.raw[:8])[0]
+                    if sec > 0:
+                        boot = str(sec)
+        except Exception:
+            pass
+    elif sys.platform.startswith("linux"):
+        parts: list[str] = []
+        try:
+            with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as fh:
+                b = fh.read().strip()
+            if b:
+                parts.append(b)
+        except OSError:
+            pass
+        try:
+            ns = os.readlink("/proc/1/ns/pid")
+            if ns:
+                parts.append(ns)
+        except OSError:
+            pass
+        boot = "/".join(parts).replace("|", "_")
+    _HOST_IDENTITY = (prefix, boot)
+    return _HOST_IDENTITY
+
+
+def _resolve_parent_pid() -> int:
+    """Return the hosting ancestor PID, skipping transient shells on Linux."""
+    if sys.platform == "win32":
+        return 0
+    pid = os.getppid()
+    if pid <= 1:
+        return 0
+    if sys.platform.startswith("linux"):
+        for _ in range(6):
+            if pid <= 1:
+                return 0
+            try:
+                with open(
+                    f"/proc/{pid}/comm", encoding="utf-8", errors="replace"
+                ) as fh:
+                    comm = fh.read().strip().lower()
+            except OSError:
+                return pid
+            if comm not in _TRANSIENT_SHELLS:
+                return pid
+            try:
+                with open(
+                    f"/proc/{pid}/stat", encoding="utf-8", errors="replace"
+                ) as fh:
+                    stat_txt = fh.read()
+                rparen = stat_txt.rfind(")")
+                if rparen < 0:
+                    return 0
+                fields = stat_txt[rparen + 2 :].split()
+                ppid = int(fields[1])
+            except (OSError, ValueError, IndexError):
+                return 0
+            if ppid <= 1 or ppid == pid:
+                return 0
+            pid = ppid
+        return 0
+    return pid
+
+
+def _stable_host_pid(state: dict, bus_dir: str, me: str) -> tuple[str | None, bool]:
+    """Verify parent PID stability across two hook calls before publishing it."""
+    ppid = _resolve_parent_pid()
+    if ppid <= 1:
+        return None, False
+    prefix, boot = host_identity()
+    if not prefix:
+        return None, False
+    prev_ppid = state.get("ppid")
+    cur_entry = state.get("host_pid")
+    cur_published = (
+        cur_entry[2]
+        if isinstance(cur_entry, list)
+        and len(cur_entry) == 3
+        and cur_entry[:2] == [bus_dir, me]
+        else ""
+    )
+    if prev_ppid == ppid:
+        candidate = f"{prefix}|{boot}|{ppid}"
+        if candidate != cur_published:
+            state["host_pid"] = [bus_dir, me, candidate]
+            return candidate, True
+        return None, False
+    state["ppid"] = ppid
+    if cur_published:
+        state["host_pid"] = [bus_dir, me, ""]
+        return "", True
+    return None, True
 
 
 def limit_reason(error: object, *, known: bool = False) -> str:
@@ -934,11 +1089,12 @@ def record_turn(
     workspace_paths: list[str] | None = None,
     st_path: str | None,
     cli_path: str | None = None,
+    track_pid: bool = True,
 ) -> None:
     """Show the session as active while a turn runs, then as idle or limited.
 
-    Opens the bus only when that changes, and now and then during a long turn so
-    that the session does not look silent.
+    Opens the bus only when that changes, when the host process identity is first
+    confirmed, and periodically during a turn so heartbeats stay current.
     """
     _, _, bus_dir = resolve_paths(cwd, workspace_paths)
     if not bus_dir or not os.path.isfile(os.path.join(bus_dir, "bus.db")):
@@ -947,16 +1103,68 @@ def record_turn(
     me = get_session_handle(state, bus_dir)
     if not me:
         return
+    host_pid_update: str | None = None
+    pid_dirty = False
+    if track_pid and st_path:
+        host_pid_update, pid_dirty = _stable_host_pid(state, bus_dir, me)
     turn, now = [bus_dir, me, status], time.time()
     last = state.get("turn")
-    if isinstance(last, list) and last[:3] == turn:
+    if isinstance(last, list) and last[:3] == turn and host_pid_update is None:
         if status != "active" or now - last[3] < _TURN_REFRESH_SECONDS:
+            if pid_dirty and state.get("ppid"):
+                save_state(st_path, state)
             return
     cli = load_cli(cli_path)
     with cli.AgentBus(bus_dir, busy_timeout_ms=_HOOK_BUSY_TIMEOUT_MS) as bus:
-        bus.set_turn(session_ref=me, status=status, reason=reason)
+        bus.set_turn(
+            session_ref=me, status=status, reason=reason, host_pid=host_pid_update
+        )
     state["turn"] = [*turn, now]
     save_state(st_path, state)
+
+
+def touch_active(
+    *,
+    cwd: str | None,
+    workspace_paths: list[str] | None = None,
+    st_path: str | None,
+    own_st_path: str | None = None,
+    cli_path: str | None = None,
+) -> None:
+    """Refresh an active parent session's heartbeat while a borrowed subagent works."""
+    _, _, bus_dir = resolve_paths(cwd, workspace_paths)
+    if not bus_dir or not os.path.isfile(os.path.join(bus_dir, "bus.db")):
+        return
+    parent_state = load_state(st_path)
+    me = get_session_handle(parent_state, bus_dir)
+    if not me:
+        return
+    now = time.time()
+    parent_turn = parent_state.get("turn")
+    if (
+        isinstance(parent_turn, list)
+        and len(parent_turn) >= 4
+        and parent_turn[:2] == [bus_dir, me]
+    ):
+        if parent_turn[2] != "active":
+            return
+        if now - parent_turn[3] < _TURN_REFRESH_SECONDS:
+            return
+    own_state = load_state(own_st_path) if own_st_path else {}
+    last_touch = own_state.get("touch")
+    if (
+        isinstance(last_touch, list)
+        and len(last_touch) >= 3
+        and last_touch[:2] == [bus_dir, me]
+        and now - last_touch[2] < _TURN_REFRESH_SECONDS
+    ):
+        return
+    cli = load_cli(cli_path)
+    with cli.AgentBus(bus_dir, busy_timeout_ms=_HOOK_BUSY_TIMEOUT_MS) as bus:
+        bus.touch_active(session_ref=me)
+    if own_st_path:
+        own_state["touch"] = [bus_dir, me, now]
+        save_state(own_st_path, own_state)
 
 
 _ROLE_RULES = {

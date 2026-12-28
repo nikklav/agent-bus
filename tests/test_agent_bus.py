@@ -1510,3 +1510,107 @@ def test_sync_prints_only_what_changed_since_the_last_one(tmp_path, capsys):
     assert "Needs a key" not in run("sync", "--as", "me")
     assert "Needs a key" in run("sync", "--as", "me", "--full")
     assert "Needs a key" in run("--json", "sync", "--as", "me")
+
+
+def test_turn_managed_host_pid_touch_active_and_v3_migration(tmp_path):
+    bus_dir = tmp_path / "bus"
+    bus_dir.mkdir()
+    db_file = bus_dir / "bus.db"
+    conn = sqlite3.connect(db_file)
+    conn.executescript(
+        """
+        CREATE TABLE sessions (
+            id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, provider TEXT NOT NULL,
+            model TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '',
+            cwd TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'active', summary TEXT NOT NULL DEFAULT '',
+            last_seen_msg_id INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL, heartbeat_at TEXT NOT NULL
+        );
+        CREATE TABLE messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL,
+            topic TEXT NOT NULL DEFAULT '', reply_to INTEGER,
+            from_session TEXT NOT NULL, to_session TEXT,
+            kind TEXT NOT NULL DEFAULT 'note', subject TEXT NOT NULL DEFAULT '',
+            body TEXT NOT NULL, refs_json TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL, acked_at TEXT
+        );
+        CREATE TABLE subscriptions (
+            session_id TEXT NOT NULL, topic TEXT NOT NULL, created_at TEXT NOT NULL,
+            PRIMARY KEY (session_id, topic)
+        );
+        CREATE TABLE notes (
+            key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_by TEXT NOT NULL,
+            version INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE claims (
+            resource TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+            note TEXT NOT NULL DEFAULT '', claimed_at TEXT NOT NULL, expires_at TEXT NOT NULL
+        );
+        CREATE TABLE topics (
+            name TEXT PRIMARY KEY, purpose TEXT NOT NULL DEFAULT '',
+            deliver TEXT NOT NULL DEFAULT 'subscribers', post TEXT NOT NULL DEFAULT 'everyone',
+            max_chars INTEGER NOT NULL DEFAULT 0, updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO sessions VALUES (
+            's-1', 'dev', 'claude-code', '', '', '', '', 'active', 'Work', 0,
+            '2026-12-20T00:00:00.000000Z', '2026-12-20T00:00:00.000000Z'
+        );
+        PRAGMA user_version = 3;
+        """
+    )
+    conn.close()
+
+    bus = AgentBus(str(bus_dir))
+    before = bus.list_sessions(include_all=True)[0]
+    assert (before["turn_managed"], before["host_pid"]) == (0, "")
+
+    bus.set_turn(session_ref="dev", status="active", host_pid="darwin:host|123|456")
+    after = bus.list_sessions(include_all=True)[0]
+    assert (after["turn_managed"], after["host_pid"]) == (1, "darwin:host|123|456")
+    # Passing host_pid=None preserves it; passing "" clears it.
+    bus.set_turn(session_ref="dev", status="idle")
+    assert bus.list_sessions(include_all=True)[0]["host_pid"] == "darwin:host|123|456"
+    bus.set_turn(session_ref="dev", status="active", host_pid="")
+    assert bus.list_sessions(include_all=True)[0]["host_pid"] == ""
+
+    # touch_active refreshes heartbeat only while status == 'active'.
+    with sqlite3.connect(db_file) as c:
+        c.execute(
+            "UPDATE sessions SET heartbeat_at = '2026-12-20T00:00:00.000000Z' WHERE name = 'dev'"
+        )
+    bus.touch_active(session_ref="dev")
+    assert (
+        bus.list_sessions(include_all=True)[0]["heartbeat_at"]
+        > "2026-12-20T00:00:00.000000Z"
+    )
+
+    bus.set_turn(session_ref="dev", status="idle")
+    with sqlite3.connect(db_file) as c:
+        c.execute(
+            "UPDATE sessions SET heartbeat_at = '2026-12-20T00:00:00.000000Z' WHERE name = 'dev'"
+        )
+    bus.touch_active(session_ref="dev")
+    idle_row = bus.list_sessions(include_all=True)[0]
+    assert (idle_row["status"], idle_row["heartbeat_at"]) == (
+        "idle",
+        "2026-12-20T00:00:00.000000Z",
+    )
+
+    # Manual summary edit while limited (without separator) is not wiped on next turn.
+    bus.set_turn(session_ref="dev", status="limited", reason="limit hit")
+    bus.update_status(session_ref="dev", summary="Fresh summary")
+    bus.set_turn(session_ref="dev", status="active")
+    assert bus.list_sessions(include_all=True)[0]["summary"] == "Fresh summary"
+
+    # MCP responses drop internal turn_managed and host_pid fields.
+    bus.set_turn(session_ref="dev", status="active", host_pid="darwin:host|123|456")
+    compact = bus_mod._compact_mcp(bus.sync(session_ref="dev"))
+    assert "turn_managed" not in compact["session"]
+    assert "host_pid" not in compact["session"]
+
+    # leave resets turn_managed and host_pid.
+    bus.leave(session_ref="dev")
+    left = bus.list_sessions(include_all=True)[0]
+    assert (left["status"], left["turn_managed"], left["host_pid"]) == ("done", 0, "")

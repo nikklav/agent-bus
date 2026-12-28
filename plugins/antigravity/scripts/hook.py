@@ -117,23 +117,25 @@ def main() -> int:
             return _emit({})
 
         if event == "PreToolUse":
+            _record_turn(payload, "active")
             tc = payload.get("toolCall")
             args = tc.get("args") if isinstance(tc, dict) else None
             tname = str(tc.get("name") or "") if isinstance(tc, dict) else ""
-            targets = core.extract_target_paths(args, tool_name=tname)
-            conflicts = core.check_claim_conflicts(
-                targets,
-                cwd=cwd,
-                workspace_paths=workspaces,
-                st_path=_state_path(payload),
-                cli_path=cli_path,
-            )
-            if conflicts:
-                reason = core.format_claim_conflict_reason(
-                    conflicts,
-                    action_hint="Coordinate via agent-bus or confirm to edit anyway.",
+            if tname not in ("run_command", "invoke_subagent", "run_workflow"):
+                targets = core.extract_target_paths(args, tool_name=tname)
+                conflicts = core.check_claim_conflicts(
+                    targets,
+                    cwd=cwd,
+                    workspace_paths=workspaces,
+                    st_path=_state_path(payload),
+                    cli_path=cli_path,
                 )
-                return _emit({"decision": "ask", "reason": reason})
+                if conflicts:
+                    reason = core.format_claim_conflict_reason(
+                        conflicts,
+                        action_hint="Coordinate via agent-bus or confirm to edit anyway.",
+                    )
+                    return _emit({"decision": "ask", "reason": reason})
             return _emit({"decision": "allow"})
 
         if event == "PostToolUse":
@@ -148,6 +150,7 @@ def main() -> int:
                     workspace_paths=workspaces,
                     st_path=st_path,
                 )
+            _record_turn(payload, "active")
             core.record_model(
                 payload.get("model"),
                 effort=payload.get("effort") or payload.get("reasoning_effort"),
